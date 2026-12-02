@@ -73,6 +73,12 @@ class Settings(BaseSettings):
     WHATSAPP_REMINDER_TEMPLATE_NAME: str = "payment_reminder_v1"
     WHATSAPP_REMINDER_TEMPLATE_LANG: str = "ur"
     WHATSAPP_COOLDOWN_DAYS: int = 3
+    WHATSAPP_REPLY_ONLY: bool = True
+
+    # Default Fuel Rates (PKR / Liter, overridden by Google Sheets Settings if present)
+    DEFAULT_PETROL_RATE_PKR: str = "280.00"
+    DEFAULT_DIESEL_RATE_PKR: str = "285.00"
+    DEFAULT_MOBIL_RATE_PKR: str = "950.00"
 
     @field_validator("WHATSAPP_API_VERSION")
     @classmethod

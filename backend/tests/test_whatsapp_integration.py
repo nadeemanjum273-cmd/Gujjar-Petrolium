@@ -19,6 +19,7 @@ import hashlib
 import json
 from decimal import Decimal
 from datetime import datetime
+from unittest.mock import MagicMock, patch
 import pytest
 from fastapi.testclient import TestClient
 
@@ -27,7 +28,8 @@ from app.core.config import settings, Settings
 from app.core.constants import MessagingMode, ReminderStatus, ReceiptStatus
 from app.services.sheets import sheets_service
 from app.services.customer_service import customer_service
-from app.services.whatsapp_service import whatsapp_service, normalize_meta_phone
+from app.services.scheduler_service import scheduler_service
+from app.services.whatsapp_service import whatsapp_service, normalize_meta_phone, ReplyOnlyPolicyError
 
 
 @pytest.fixture
@@ -329,3 +331,193 @@ def test_reminder_send_unauthorized(client):
         json={"customer_id": "CUST-001", "reminder_type": "GENTLE"},
     )
     assert resp.status_code in [401, 403]
+
+
+def _sign_payload(payload_bytes: bytes) -> str:
+    digest = hmac.new(
+        settings.META_APP_SECRET.encode("utf-8"),
+        payload_bytes,
+        hashlib.sha256,
+    ).hexdigest()
+    return f"sha256={digest}"
+
+
+# 12. Public /webhook and /api/webhook GET verification
+@pytest.mark.parametrize("path", ["/webhook", "/api/webhook"])
+def test_public_webhook_get_verification(client, path):
+    verify_token = settings.WHATSAPP_WEBHOOK_VERIFY_TOKEN
+    challenge = "987654321"
+
+    ok_resp = client.get(
+        f"{path}?hub.mode=subscribe&hub.verify_token={verify_token}&hub.challenge={challenge}"
+    )
+    assert ok_resp.status_code == 200
+    assert ok_resp.text == challenge
+    assert ok_resp.headers["content-type"].startswith("text/plain")
+
+    bad_resp = client.get(
+        f"{path}?hub.mode=subscribe&hub.verify_token=wrong_token&hub.challenge={challenge}"
+    )
+    assert bad_resp.status_code == 403
+
+
+# 13. LIVE mode signature verification & status/read receipt loop prevention
+@pytest.mark.parametrize("path", ["/webhook", "/api/webhook"])
+def test_webhook_live_signature_and_ignores_statuses(client, monkeypatch, path):
+    monkeypatch.setattr(settings, "MESSAGING_MODE", MessagingMode.LIVE)
+    status_payload = {
+        "object": "whatsapp_business_account",
+        "entry": [
+            {
+                "id": "WABA_ID",
+                "changes": [
+                    {
+                        "field": "messages",
+                        "value": {
+                            "messaging_product": "whatsapp",
+                            "metadata": {"display_phone_number": "923009998888"},
+                            "statuses": [
+                                {"id": "wamid.STATUS_1", "status": "read", "timestamp": "1729851000"},
+                                {"id": "wamid.STATUS_2", "status": "delivered", "timestamp": "1729851001"},
+                            ],
+                        },
+                    }
+                ],
+            }
+        ],
+    }
+    raw = json.dumps(status_payload).encode("utf-8")
+
+    # Missing/bad signature rejected in LIVE mode
+    assert client.post(path, content=raw, headers={"Content-Type": "application/json"}).status_code == 403
+    assert (
+        client.post(
+            path,
+            content=raw,
+            headers={"Content-Type": "application/json", "X-Hub-Signature-256": "sha256=deadbeef"},
+        ).status_code
+        == 403
+    )
+
+    with patch.object(whatsapp_service._session, "post") as mock_post:
+        resp = client.post(
+            path,
+            content=raw,
+            headers={"Content-Type": "application/json", "X-Hub-Signature-256": _sign_payload(raw)},
+        )
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["status"] == "EVENT_RECEIVED"
+        assert data["ignored_statuses"] == 2
+        assert data["processed_events"] == 0
+        mock_post.assert_not_called()
+
+
+# 14. Strict reply-only safety rule in LIVE mode
+def test_reply_only_blocks_outbound_templates_and_broadcasts_in_live_mode(client, monkeypatch):
+    monkeypatch.setattr(settings, "MESSAGING_MODE", MessagingMode.LIVE)
+    monkeypatch.setattr(settings, "WHATSAPP_REPLY_ONLY", True)
+
+    with patch.object(whatsapp_service._session, "post") as mock_post:
+        # 1. Direct template send blocked
+        with pytest.raises(ReplyOnlyPolicyError):
+            whatsapp_service.send_template_message(
+                to_phone="+923000000001",
+                template_name="payment_reminder_v1",
+                template_lang="ur",
+                body_parameters=["Tariq", "PKR 50,000", "10", "Muhammad Asad"],
+            )
+
+        # 2. Unsolicited session reply without inbound message ID blocked
+        with pytest.raises(ReplyOnlyPolicyError):
+            whatsapp_service.send_session_reply(to_phone="+923000000001", message_text="Unsolicited broadcast")
+
+        # 3. Manager reminder endpoint blocked in LIVE reply-only mode
+        headers = {"X-Dev-Manager-Secret": settings.ADMIN_SESSION_SECRET}
+        rem_resp = client.post(
+            "/api/v1/reminders/send",
+            json={"customer_id": "CUST-001", "reminder_type": "GENTLE", "override_cooldown": True},
+            headers=headers,
+        )
+        assert rem_resp.status_code == 403
+
+        # 4. Scheduler batch blocked in LIVE reply-only mode
+        sched_summary = scheduler_service.run_scheduler_batch(actor_name="Test")
+        assert sched_summary["reply_only_blocked"] is True
+        assert sched_summary["dispatched_live"] == 0
+
+        mock_post.assert_not_called()
+
+
+# 15. End-to-end LIVE webhook -> Urdu/Roman Urdu assistant -> Meta Graph API reply
+def test_webhook_live_assistant_replies_via_graph_api(client, monkeypatch):
+    monkeypatch.setattr(settings, "MESSAGING_MODE", MessagingMode.LIVE)
+    monkeypatch.setattr(settings, "WHATSAPP_REPLY_ONLY", True)
+
+    mock_resp = MagicMock()
+    mock_resp.status_code = 200
+    mock_resp.json.return_value = {
+        "messaging_product": "whatsapp",
+        "contacts": [{"input": "923000000001", "wa_id": "923000000001"}],
+        "messages": [{"id": "wamid.REPLY_OUT_1"}],
+    }
+
+    expected_url = (
+        f"https://graph.facebook.com/{settings.WHATSAPP_API_VERSION}/"
+        f"{settings.WHATSAPP_PHONE_NUMBER_ID}/messages"
+    )
+
+    test_cases = [
+        ("wamid.IN_RATE_ROMAN", "923000000001", "Assalam o Alaikum, aaj petrol aur diesel ka rate kya hai?", "280.00"),
+        ("wamid.IN_RATE_URDU", "923000000001", "آج پیٹرول اور ڈیزل کا ریٹ بتائیں", "285.00"),
+        ("wamid.IN_KHATA_ROMAN", "923000000001", "Bhai mera khata aur baqaya kitna hai?", "Mojooda Baqaya"),
+        ("wamid.IN_KHATA_URDU", "923000000001", "میرا کھاتہ اور بقایا بتائیں", "موجودہ بقایا"),
+        ("wamid.IN_STATION", "923000000001", "Pump ki location aur bank account number bhejein", "Kot Gujjran"),
+    ]
+
+    with patch.object(whatsapp_service._session, "post", return_value=mock_resp) as mock_post:
+        for msg_id, from_phone, text_body, expected_snippet in test_cases:
+            payload = {
+                "object": "whatsapp_business_account",
+                "entry": [
+                    {
+                        "id": "WABA_ID",
+                        "changes": [
+                            {
+                                "field": "messages",
+                                "value": {
+                                    "messaging_product": "whatsapp",
+                                    "metadata": {"display_phone_number": "923009998888"},
+                                    "messages": [
+                                        {
+                                            "from": from_phone,
+                                            "id": msg_id,
+                                            "timestamp": "1729852000",
+                                            "type": "text",
+                                            "text": {"body": text_body},
+                                        }
+                                    ],
+                                },
+                            }
+                        ],
+                    }
+                ],
+            }
+            raw = json.dumps(payload).encode("utf-8")
+            resp = client.post(
+                "/webhook",
+                content=raw,
+                headers={"Content-Type": "application/json", "X-Hub-Signature-256": _sign_payload(raw)},
+            )
+            assert resp.status_code == 200
+            assert resp.json()["processed_events"] == 1
+
+            call_args = mock_post.call_args
+            assert call_args.args[0] == expected_url
+            sent_json = call_args.kwargs["json"]
+            assert sent_json["to"] == from_phone
+            assert sent_json["type"] == "text"
+            assert expected_snippet in sent_json["text"]["body"]
+
+        assert mock_post.call_count == len(test_cases)
+

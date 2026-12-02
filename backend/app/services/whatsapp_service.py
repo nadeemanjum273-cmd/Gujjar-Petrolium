@@ -26,8 +26,13 @@ from app.core.constants import MessagingMode, ReminderStatus, ReminderType, Rece
 from app.services.sheets import sheets_service, parse_sheet_amount
 from app.services.customer_service import customer_service
 from app.services.ledger_service import ledger_service
+from app.services.assistant_service import assistant_service
 
 logger = logging.getLogger(__name__)
+
+
+class ReplyOnlyPolicyError(RuntimeError):
+    """Raised when an outbound broadcast or non-reply message is blocked by reply-only safety."""
 
 
 def normalize_meta_phone(phone: str) -> str:
@@ -73,6 +78,10 @@ class WhatsAppService:
     def is_dry_run(self) -> bool:
         return settings.MESSAGING_MODE == MessagingMode.DRY_RUN
 
+    @property
+    def is_reply_only(self) -> bool:
+        return settings.WHATSAPP_REPLY_ONLY
+
     # =========================================================================
     # Webhook Verification & Security
     # =========================================================================
@@ -82,7 +91,14 @@ class WhatsAppService:
         Validates Meta's GET Webhook Challenge according to official docs.
         Returns the challenge string if valid, None if invalid.
         """
-        if mode == "subscribe" and token == settings.WHATSAPP_WEBHOOK_VERIFY_TOKEN:
+        expected_token = settings.WHATSAPP_WEBHOOK_VERIFY_TOKEN or ""
+        if (
+            mode == "subscribe"
+            and token
+            and expected_token
+            and hmac.compare_digest(token, expected_token)
+            and challenge is not None
+        ):
             logger.info("Meta Webhook verification succeeded")
             return challenge
         logger.warning("Meta Webhook verification failed: invalid token or mode")
@@ -93,18 +109,20 @@ class WhatsAppService:
         Verifies HMAC-SHA256 signature from Meta (X-Hub-Signature-256).
         Protects against spoofed incoming webhook requests.
         """
-        if not signature_header:
+        if not signature_header or not signature_header.startswith("sha256="):
             return False
 
-        if not signature_header.startswith("sha256="):
+        app_secret = settings.META_APP_SECRET or ""
+        if not app_secret:
+            logger.error("META_APP_SECRET is not configured; rejecting webhook POST")
             return False
 
-        expected_sig = signature_header.split("sha256=", 1)[1].strip()
+        expected_sig = signature_header.split("sha256=", 1)[1].strip().lower()
         computed_sig = hmac.new(
-            settings.META_APP_SECRET.encode("utf-8"),
+            app_secret.encode("utf-8"),
             payload_bytes,
             hashlib.sha256,
-        ).hexdigest()
+        ).hexdigest().lower()
 
         return hmac.compare_digest(expected_sig, computed_sig)
 
@@ -129,38 +147,16 @@ class WhatsAppService:
     # Outbound Message Sending
     # =========================================================================
 
-    def send_template_message(
+    def _dispatch_graph_message(
         self,
-        to_phone: str,
-        template_name: str,
-        template_lang: str,
-        body_parameters: List[str],
+        payload: Dict[str, Any],
+        formatted_phone: str,
+        dry_run_label: str,
     ) -> Dict[str, Any]:
-        """
-        Sends an approved Meta WhatsApp Message Template.
-        In DRY_RUN mode, generates a simulated delivery response without making network calls.
-        """
-        formatted_phone = normalize_meta_phone(to_phone)
-        payload = {
-            "messaging_product": "whatsapp",
-            "recipient_type": "individual",
-            "to": formatted_phone,
-            "type": "template",
-            "template": {
-                "name": template_name,
-                "language": {"code": template_lang},
-                "components": [
-                    {
-                        "type": "body",
-                        "parameters": [{"type": "text", "text": str(p)} for p in body_parameters],
-                    }
-                ],
-            },
-        }
-
+        """Dispatch a prepared payload to Meta Graph API (or simulate in DRY_RUN mode)."""
         if self.is_dry_run:
             simulated_wamid = f"wamid.HBgL{uuid.uuid4().hex[:16]}simulated"
-            logger.info("DRY_RUN: Simulated template '%s' sent to %s (wamid: %s)", template_name, formatted_phone, simulated_wamid)
+            logger.info("DRY_RUN: Simulated %s to %s (wamid: %s)", dry_run_label, formatted_phone, simulated_wamid)
             return {
                 "messaging_product": "whatsapp",
                 "contacts": [{"input": formatted_phone, "wa_id": formatted_phone}],
@@ -189,12 +185,66 @@ class WhatsAppService:
             logger.error("Network error while connecting to Meta WhatsApp API: %s", exc)
             raise RuntimeError(f"Failed to communicate with Meta Cloud API: {str(exc)}")
 
-    def send_session_reply(self, to_phone: str, message_text: str) -> Dict[str, Any]:
+    def send_template_message(
+        self,
+        to_phone: str,
+        template_name: str,
+        template_lang: str,
+        body_parameters: List[str],
+    ) -> Dict[str, Any]:
         """
-        Sends a free-form customer service reply within the allowed 24-hour service window.
+        Sends an approved Meta WhatsApp Message Template.
+        Blocked in LIVE mode when WHATSAPP_REPLY_ONLY=True to prevent business-initiated broadcasts.
+        In DRY_RUN mode, generates a simulated delivery response without making network calls.
         """
+        if self.is_reply_only and not self.is_dry_run:
+            logger.warning(
+                "Blocked outbound template '%s' to %s because WHATSAPP_REPLY_ONLY=True",
+                template_name,
+                to_phone,
+            )
+            raise ReplyOnlyPolicyError(
+                "Reply-only safety rule is active: business-initiated templates and outbound broadcasts are disabled."
+            )
+
         formatted_phone = normalize_meta_phone(to_phone)
         payload = {
+            "messaging_product": "whatsapp",
+            "recipient_type": "individual",
+            "to": formatted_phone,
+            "type": "template",
+            "template": {
+                "name": template_name,
+                "language": {"code": template_lang},
+                "components": [
+                    {
+                        "type": "body",
+                        "parameters": [{"type": "text", "text": str(p)} for p in body_parameters],
+                    }
+                ],
+            },
+        }
+        return self._dispatch_graph_message(payload, formatted_phone, f"template '{template_name}'")
+
+    def send_session_reply(
+        self,
+        to_phone: str,
+        message_text: str,
+        inbound_message_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        Sends a free-form customer service reply strictly in direct response to an incoming user message.
+        """
+        if self.is_reply_only and not inbound_message_id:
+            raise ReplyOnlyPolicyError(
+                "Reply-only safety rule is active: replies may only be sent in direct response to an incoming user message."
+            )
+
+        formatted_phone = normalize_meta_phone(to_phone)
+        if not formatted_phone:
+            raise ValueError("Cannot send WhatsApp reply without a valid recipient phone number.")
+
+        payload: Dict[str, Any] = {
             "messaging_product": "whatsapp",
             "recipient_type": "individual",
             "to": formatted_phone,
@@ -204,37 +254,7 @@ class WhatsAppService:
                 "body": message_text,
             },
         }
-
-        if self.is_dry_run:
-            simulated_wamid = f"wamid.HBgL{uuid.uuid4().hex[:16]}simulated"
-            logger.info("DRY_RUN: Simulated session text sent to %s (wamid: %s)", formatted_phone, simulated_wamid)
-            return {
-                "messaging_product": "whatsapp",
-                "contacts": [{"input": formatted_phone, "wa_id": formatted_phone}],
-                "messages": [{"id": simulated_wamid}],
-                "dry_run": True,
-                "simulated": True,
-            }
-
-        headers = {
-            "Authorization": f"Bearer {settings.WHATSAPP_ACCESS_TOKEN}",
-            "Content-Type": "application/json",
-        }
-
-        try:
-            resp = self._session.post(self.api_url, json=payload, headers=headers, timeout=10.0)
-            data = resp.json()
-
-            if resp.status_code >= 400:
-                err_msg = data.get("error", {}).get("message", f"Meta API HTTP {resp.status_code}")
-                logger.error("Meta API Error (%d): %s", resp.status_code, err_msg)
-                raise RuntimeError(f"Meta API Error: {err_msg}")
-
-            data["dry_run"] = False
-            return data
-        except requests.exceptions.RequestException as exc:
-            logger.error("Network error sending WhatsApp reply: %s", exc)
-            raise RuntimeError(f"Failed to send session reply: {str(exc)}")
+        return self._dispatch_graph_message(payload, formatted_phone, "session reply")
 
     # =========================================================================
     # Reminder Workflow Engine
@@ -472,173 +492,62 @@ class WhatsAppService:
 
         return None
 
-    def process_inbound_message(self, message_payload: Dict[str, Any]) -> Dict[str, Any]:
+    def process_inbound_message(
+        self,
+        message_payload: Dict[str, Any],
+        business_phone_number: Optional[str] = None,
+    ) -> Dict[str, Any]:
         """
-        Processes inbound customer message:
-        - LEDGER / کھاتہ: Returns permitted balance information for registered phone only.
-        - HELP / مدد: Returns pump contact, location, and banking instructions.
-        - STOP / بند: Records opt-out and sets whatsapp_consent = False.
-        - START / شروع: Records opt-in and sets whatsapp_consent = True.
-        - Media (Images/Documents): Records receipt into ReceiptQueue for manager approval.
+        Processes an inbound WhatsApp message via Gujjar-Petroleum assistant logic
+        and sends a reply strictly in direct response to the incoming user message.
         """
-        msg_id = message_payload.get("id")
+        if not isinstance(message_payload, dict):
+            return {"action": "IGNORED_INVALID_PAYLOAD"}
+
+        msg_id = str(message_payload.get("id", "")).strip()
+        sender_phone = str(message_payload.get("from", "")).strip()
+        if not msg_id or not sender_phone:
+            logger.warning("Ignoring malformed inbound message missing id or from")
+            return {"action": "IGNORED_INVALID_PAYLOAD"}
+
+        # Never reply to echoed messages from our own business WhatsApp number
+        normalized_sender = normalize_meta_phone(sender_phone)
+        if business_phone_number and normalize_meta_phone(business_phone_number) == normalized_sender:
+            logger.info("Ignoring echoed message from business phone %s", sender_phone)
+            return {"action": "IGNORED_SELF_MESSAGE"}
+
         if self.is_event_duplicate(f"msg_{msg_id}"):
             logger.info("Ignoring duplicate inbound message: %s", msg_id)
-            return {"status": "duplicate_ignored"}
+            return {"status": "duplicate_ignored", "action": "DUPLICATE_IGNORED"}
 
-        sender_phone = message_payload.get("from", "")
-        msg_type = message_payload.get("type", "")
-
-        # Look up customer by phone
+        # Look up customer by normalized phone
         matched_customer = None
-        normalized_sender = normalize_meta_phone(sender_phone)
-        for cust in customer_service.list_customers():
-            cust_phone_norm = normalize_meta_phone(cust.phone)
-            if cust_phone_norm and cust_phone_norm == normalized_sender:
-                matched_customer = cust
-                break
+        if normalized_sender:
+            for cust in customer_service.list_customers():
+                cust_phone_norm = normalize_meta_phone(cust.phone)
+                if cust_phone_norm and cust_phone_norm == normalized_sender:
+                    matched_customer = cust
+                    break
 
-        # Case 1: Media Message (Payment Receipt Slip)
-        if msg_type in ["image", "document"]:
-            media_info = message_payload.get(msg_type, {})
-            media_id = media_info.get("id", "")
-            caption = media_info.get("caption", "")
+        result = assistant_service.handle_inbound_message(
+            message_payload=message_payload,
+            sender_phone=sender_phone,
+            matched_customer=matched_customer,
+        )
 
-            cust_id = matched_customer.id if matched_customer else f"UNREG-{sender_phone}"
-
-            # Create entry in ReceiptQueue
-            existing_rcpts = sheets_service.read_records("ReceiptQueue")
-            existing_nums = [
-                int(r["id"].split("-")[1])
-                for r in existing_rcpts
-                if r.get("id", "").startswith("RCPT-") and r.get("id", "").split("-")[1].isdigit()
-            ]
-            next_num = max(existing_nums, default=0) + 1
-            rcpt_id = f"RCPT-{next_num:03d}"
-
-            now_iso = datetime.utcnow().isoformat()
-            rcpt_entry = {
-                "id": rcpt_id,
-                "customer_id": cust_id,
-                "claimed_amount": "0.00",  # To be reviewed and entered by manager
-                "payment_date": now_iso,
-                "channel": "WHATSAPP",
-                "transaction_reference": f"WA-MEDIA-{media_id}",
-                "receipt_image_url": f"https://graph.facebook.com/{settings.WHATSAPP_API_VERSION}/{media_id}",
-                "notes": caption or "رسید بذریعہ واٹس ایپ",
-                "status": ReceiptStatus.PENDING_VERIFICATION.value,
-            }
-            sheets_service.append_record("ReceiptQueue", rcpt_entry)
-
-            # Reply to customer
-            reply_text = (
-                "محترم کسٹمر، آپ کی ادائیگی کی رسید موصول ہو گئی ہے۔ "
-                "ہماری انتظامیہ تصدیق کے بعد رقم آپ کے کھاتے میں جمع کر لے گی۔ شکریہ!\n"
-                f"— {settings.BUSINESS_NAME_UR}"
+        reply_text = result.get("reply_text")
+        if reply_text:
+            delivery = self.send_session_reply(
+                to_phone=sender_phone,
+                message_text=reply_text,
+                inbound_message_id=msg_id,
             )
-            self.send_session_reply(sender_phone, reply_text)
-
-            return {
-                "action": "RECEIPT_QUEUED",
-                "receipt_id": rcpt_id,
-                "customer_id": cust_id,
-                "media_id": media_id,
-            }
-
-        # Case 2: Text Message
-        text_body = message_payload.get("text", {}).get("body", "").strip()
-        command = text_body.upper()
-
-        if "LEDGER" in command or "کھاتہ" in command or "بیلنس" in command or "BALANCE" in command:
-            if not matched_customer:
-                reply = (
-                    "معذرت! آپ کا یہ فون نمبر گجر پیٹرولیم کوٹ گجراں کے کسٹمر سسٹم میں رجسٹرڈ نہیں ہے۔ "
-                    f"کھاتہ کھولنے کے لیے منیجر {settings.MANAGER_NAME} سے رابطہ کریں۔"
-                )
-                self.send_session_reply(sender_phone, reply)
-                return {"action": "UNAUTHORIZED_LEDGER_REQUEST", "phone": sender_phone}
-
-            cust_id = matched_customer.id
-            cust_name = matched_customer.name_ur or matched_customer.name
-            ledger = ledger_service.get_customer_ledger(cust_id)
-            bal_pkr = f"PKR {ledger.outstanding_balance:,.2f}"
-            limit_pkr = f"PKR {ledger.credit_limit:,.2f}"
-
-            reply = (
-                f"محترم {cust_name} صاحب،\n"
-                f"گجر پیٹرولیم کوٹ گجراں میں آپ کا اکاؤنٹ خلاصہ:\n"
-                f"موجودہ بقایا: {bal_pkr}\n"
-                f"کریڈٹ کی حد: {limit_pkr}\n"
-                f"تاخیر: {ledger.days_overdue} دن\n"
-                f"تفصیلی کھاتے کی نقل کے لیے پمپ تشریف لائیں یا رابطہ کریں۔"
-            )
-            self.send_session_reply(sender_phone, reply)
-            return {"action": "LEDGER_SENT", "customer_id": cust_id}
-
-        elif "STOP" in command or "بند" in command or "OPT OUT" in command:
-            if matched_customer:
-                cust_id = matched_customer.id
-                sheets_service.update_cell_by_id("Customers", cust_id, "whatsapp_consent", "FALSE")
-                try:
-                    sheets_service.append_record("AuditLog", {
-                        "id": f"AUD-{uuid.uuid4().hex[:8].upper()}",
-                        "timestamp": datetime.utcnow().isoformat(),
-                        "actor_name": f"CUSTOMER-{cust_id}",
-                        "actor_role": "CUSTOMER",
-                        "action": AuditAction.UPDATE.value,
-                        "entity_type": "CUSTOMER",
-                        "entity_id": cust_id,
-                        "details": "Customer opted out of WhatsApp reminders (STOP command)",
-                        "details_ur": "کسٹمر نے واٹس ایپ ریمائنڈرز بند کرنے کی درخواست کی (STOP)",
-                    })
-                except Exception:
-                    pass
-
-            reply = (
-                "آپ کو واٹس ایپ وصولی ریمائنڈرز کی فہرست سے نکال دیا گیا ہے۔ "
-                "دوبارہ فعال کرنے کے لیے کسی بھی وقت 'START' لکھ کر بھیجیں۔ شکریہ!"
-            )
-            self.send_session_reply(sender_phone, reply)
-            return {"action": "OPT_OUT", "phone": sender_phone}
-
-        elif "START" in command or "شروع" in command:
-            if matched_customer:
-                cust_id = matched_customer.id
-                sheets_service.update_cell_by_id("Customers", cust_id, "whatsapp_consent", "TRUE")
-                try:
-                    sheets_service.append_record("AuditLog", {
-                        "id": f"AUD-{uuid.uuid4().hex[:8].upper()}",
-                        "timestamp": datetime.utcnow().isoformat(),
-                        "actor_name": f"CUSTOMER-{cust_id}",
-                        "actor_role": "CUSTOMER",
-                        "action": AuditAction.UPDATE.value,
-                        "entity_type": "CUSTOMER",
-                        "entity_id": cust_id,
-                        "details": "Customer opted into WhatsApp notifications (START command)",
-                        "details_ur": "کسٹمر نے واٹس ایپ اطلاعات فعال کیں (START)",
-                    })
-                except Exception:
-                    pass
-
-            reply = (
-                "خوش آمدید! آپ کے نمبر پر گجر پیٹرولیم کی واٹس ایپ اطلاعات دوبارہ فعال کر دی گئی ہیں۔ شکریہ!"
-            )
-            self.send_session_reply(sender_phone, reply)
-            return {"action": "OPT_IN", "phone": sender_phone}
-
+            result["reply_sent"] = True
+            result["wamid"] = delivery.get("messages", [{}])[0].get("id")
         else:
-            # Default HELP / معلومات
-            reply = (
-                f"{settings.BUSINESS_NAME_UR}\n"
-                f"کھاتہ اور وصولی کسٹمر سروس:\n"
-                f"• اپنا کھاتہ دیکھنے کے لیے 'LEDGER' لکھیں\n"
-                f"• نوٹیفکیشن بند کرنے کے لیے 'STOP' لکھیں\n"
-                f"• رسید بھیجنے کے لیے تصویر ارسال کریں\n"
-                f"رابطہ: {settings.MANAGER_NAME} (0300-1234567)\n"
-                f"مقام: کوٹ گجراں، پنجاب"
-            )
-            self.send_session_reply(sender_phone, reply)
-            return {"action": "HELP_SENT", "phone": sender_phone}
+            result["reply_sent"] = False
+
+        return result
 
 
 whatsapp_service = WhatsAppService()

@@ -162,10 +162,25 @@ class SchedulerService:
         """
         Executes a scheduled reminder run.
         In DRY_RUN mode: generates simulated queue items.
-        In LIVE mode: dispatches official WhatsApp Cloud API templates if authorized.
+        In LIVE mode: strictly blocked when WHATSAPP_REPLY_ONLY=True to prevent outbound broadcasts.
         Logs every attempt and outcome to the audit trail.
         """
         now_pkt = self.get_current_pkt_time()
+        if whatsapp_service.is_reply_only and not whatsapp_service.is_dry_run:
+            logger.warning("Scheduler batch skipped in LIVE mode because WHATSAPP_REPLY_ONLY=True")
+            return {
+                "run_at_pkt": now_pkt.isoformat(),
+                "actor_name": actor_name,
+                "messaging_mode": settings.MESSAGING_MODE,
+                "reply_only_blocked": True,
+                "total_candidates": 0,
+                "dispatched_live": 0,
+                "simulated_dry_run": 0,
+                "failed": 0,
+                "details": [],
+                "message": "Reply-only safety rule active: outbound scheduled broadcasts are disabled.",
+            }
+
         evaluation = self.evaluate_candidates()
         candidates = evaluation["eligible_candidates"]
 

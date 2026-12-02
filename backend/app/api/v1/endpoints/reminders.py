@@ -23,7 +23,7 @@ from app.schemas.reminder import (
 from app.schemas.common import APIResponse
 from app.services.sheets import sheets_service, parse_sheet_amount
 from app.services.customer_service import customer_service
-from app.services.whatsapp_service import whatsapp_service
+from app.services.whatsapp_service import whatsapp_service, ReplyOnlyPolicyError
 
 router = APIRouter(prefix="/reminders", tags=["Reminders"])
 
@@ -143,6 +143,8 @@ def send_reminder(
         )
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+    except ReplyOnlyPolicyError as exc:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc))
     except RuntimeError as exc:
         raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc))
 
