@@ -37,6 +37,7 @@ from app.services.sample_data import (
     SAMPLE_REMINDERS,
     SAMPLE_SETTINGS,
     SAMPLE_AUDIT_LOGS,
+    SAMPLE_FUEL_RATES,
 )
 
 # ------------------------------------------------------------------------------
@@ -61,6 +62,12 @@ SHEET_SCHEMAS: Dict[str, List[str]] = {
     "AuditLog": [
         "id", "action", "entity_type", "entity_id",
     ],
+    "Fuel_Rates": [
+        "fuel_type", "rate_pkr",
+    ],
+    "Payment_Slips": [
+        "id", "customer_id", "amount_pkr", "status",
+    ],
 }
 
 TAB_SPECIFIC_ID_ALIASES: Dict[str, List[str]] = {
@@ -70,6 +77,7 @@ TAB_SPECIFIC_ID_ALIASES: Dict[str, List[str]] = {
     "ReminderLog": ["reminder_id", "id"],
     "Settings": ["setting_key", "key"],
     "AuditLog": ["audit_id", "id"],
+    "Payment_Slips": ["slip_id", "id"],
 }
 
 # Column aliases mapping logical field -> possible spreadsheet column headers
@@ -140,6 +148,20 @@ COLUMN_ALIASES: Dict[str, List[str]] = {
     "entity_id": ["entity_id", "target_id"],
     "details": ["details", "new_value_summary", "reason"],
     "details_ur": ["details_ur"],
+
+    # Fuel_Rates
+    "rate_pkr": ["rate_pkr", "rate", "price_pkr", "unit_rate_pkr", "price"],
+    "fuel_type_ur": ["fuel_type_ur", "item_ur"],
+    "unit": ["unit"],
+
+    # Payment_Slips (keep distinct from Customers/Transactions/ReceiptQueue aliases)
+    "sender_phone": ["sender_phone"],
+    "amount_pkr": ["amount_pkr"],
+    "bank_name": ["bank_name"],
+    "tid": ["tid", "payment_tid"],
+    "media_id": ["media_id"],
+    "extraction_source": ["extraction_source"],
+    "submitted_at": ["submitted_at"],
 }
 
 
@@ -301,6 +323,68 @@ class MockSpreadsheet:
             ])
         self.worksheets_dict["AuditLog"] = MockWorksheet("AuditLog", headers_aud, aud_rows)
 
+        # 7. Fuel_Rates
+        headers_rates = ["fuel_type", "fuel_type_ur", "rate_pkr", "unit", "status", "updated_at"]
+        rate_rows = [
+            [
+                r["fuel_type"], r["fuel_type_ur"], r["rate_pkr"],
+                r["unit"], r["status"], r["updated_at"],
+            ]
+            for r in SAMPLE_FUEL_RATES
+        ]
+        self.worksheets_dict["Fuel_Rates"] = MockWorksheet("Fuel_Rates", headers_rates, rate_rows)
+
+        # 8. Payment_Slips
+        headers_slips = [
+            "slip_id", "customer_id", "sender_phone", "amount_pkr", "bank_name",
+            "tid", "media_id", "status", "extraction_source", "notes", "submitted_at",
+        ]
+        self.worksheets_dict["Payment_Slips"] = MockWorksheet("Payment_Slips", headers_slips, [])
+
+        # 9. Chat_Logs
+        headers_chat = [
+            "Timestamp", "Phone", "Customer_Name", "Direction", "Sender_Type", "Message_Text", "Media_Info"
+        ]
+        sample_chats = [
+            [
+                "2026-12-02T05:10:00+00:00",
+                "923000000001",
+                "Chaudhry Tariq Gujjar",
+                "INBOUND",
+                "Customer",
+                "Assalam o Alaikum, vehicle GLT-4412 diesel fueling karwani hai",
+                "",
+            ],
+            [
+                "2026-12-02T05:10:03+00:00",
+                "923000000001",
+                "Chaudhry Tariq Gujjar",
+                "OUTBOUND",
+                "AI_Bot",
+                "📒 *Mohtaram Chaudhry Tariq Gujjar — Khata Summary*\n• Account / Vehicle ID: CUST-001 (GLT-4412, LXZ-890)\n• Mojooda Baqaya: PKR 85,500.00\n• Credit Limit: PKR 250,000.00\n\nAaj kitne liter Diesel ya Petrol chahiye?",
+                "wamid.HBgLMjAyNjEwMjUxMjAwMDFGAFRlc3RfU2FtcGxlXzAxAA==",
+            ],
+            [
+                "2026-12-02T05:20:00+00:00",
+                "923007776655",
+                "Nadeem",
+                "INBOUND",
+                "Customer",
+                "Mra name nadeem ha ,tracker fueling krwni ha vehicle GAL 73937 number",
+                "",
+            ],
+            [
+                "2026-12-02T05:20:02+00:00",
+                "923007776655",
+                "Nadeem",
+                "OUTBOUND",
+                "AI_Bot",
+                "Salam Nadeem sahab! Gaari number GAL 73937 hamare Khata record mein maujood nahi hai. Kya aap cash/online payment par fueling karwana chahte hain ya naya khata account khulwana hai? Kitne liter Diesel/Petrol chahiye?",
+                "",
+            ],
+        ]
+        self.worksheets_dict["Chat_Logs"] = MockWorksheet("Chat_Logs", headers_chat, sample_chats)
+
     def worksheets(self) -> List[MockWorksheet]:
         return list(self.worksheets_dict.values())
 
@@ -388,6 +472,8 @@ class GoogleSheetsService:
 
     def reset_mock(self):
         """Reset mock data to clean state for automated test isolation."""
+        self._cache.clear()
+        self._worksheet_cache.clear()
         if self._is_mock:
             self._spreadsheet = MockSpreadsheet()
 
@@ -553,6 +639,274 @@ class GoogleSheetsService:
             raise
 
     # --------------------------------------------------------------------------
+    # Optional Tab Helpers (Fuel_Rates, Khata_Ledger, Payment_Slips)
+    # --------------------------------------------------------------------------
+    def read_optional_records(self, tab_name: str) -> List[Dict[str, Any]]:
+        """Read records from an optional worksheet tab, returning [] if absent."""
+        try:
+            if tab_name in SHEET_SCHEMAS:
+                return self.read_records(tab_name)
+            ws = self._worksheet_cache.get(tab_name) or self._spreadsheet.worksheet(tab_name)
+            self._worksheet_cache[tab_name] = ws
+            all_values = ws.get_all_values()
+            if len(all_values) <= 1:
+                return []
+            headers = [str(h).strip().lower() for h in all_values[0]]
+            records: List[Dict[str, Any]] = []
+            for row_num, row_data in enumerate(all_values[1:], start=2):
+                item: Dict[str, Any] = {}
+                for idx, header in enumerate(headers):
+                    if header:
+                        item[header] = str(row_data[idx]).strip() if idx < len(row_data) else ""
+                item["_row_number"] = row_num
+                records.append(item)
+            return records
+        except Exception:
+            return []
+
+    def append_or_create_record(self, tab_name: str, headers: List[str], record_data: Dict[str, Any]) -> bool:
+        """Append to a tab, creating the worksheet with headers if missing in live Google Sheets."""
+        try:
+            self.append_record(tab_name, record_data)
+            return True
+        except SchemaValidationError:
+            if self._is_mock or not hasattr(self._spreadsheet, "add_worksheet"):
+                return False
+            try:
+                ws = self._spreadsheet.add_worksheet(title=tab_name, rows="1000", cols=str(max(len(headers), 10)))
+                ws.append_row(headers, value_input_option="USER_ENTERED")
+                self._worksheet_cache[tab_name] = ws
+                self.append_record(tab_name, record_data)
+                return True
+            except Exception as exc:
+                logger.warning("Could not create/append optional tab '%s': %s", tab_name, exc)
+                return False
+
+    # --------------------------------------------------------------------------
+    # Chat_Logs Helpers (Live WhatsApp Chat Viewer & Human Takeover)
+    # --------------------------------------------------------------------------
+    CHAT_LOGS_TAB = "Chat_Logs"
+    CHAT_LOGS_HEADERS = [
+        "Timestamp",
+        "Phone",
+        "Customer_Name",
+        "Direction",
+        "Sender_Type",
+        "Message_Text",
+        "Media_Info",
+    ]
+
+    def _get_or_create_chat_logs_worksheet(self) -> Any:
+        ws = self._worksheet_cache.get(self.CHAT_LOGS_TAB)
+        if ws is not None:
+            return ws
+        try:
+            ws = self._spreadsheet.worksheet(self.CHAT_LOGS_TAB)
+            row1 = ws.row_values(1)
+            if not row1:
+                ws.append_row(self.CHAT_LOGS_HEADERS, value_input_option="USER_ENTERED")
+            self._worksheet_cache[self.CHAT_LOGS_TAB] = ws
+            return ws
+        except Exception:
+            if self._is_mock:
+                ws = MockWorksheet(self.CHAT_LOGS_TAB, self.CHAT_LOGS_HEADERS, [])
+                self._spreadsheet.worksheets_dict[self.CHAT_LOGS_TAB] = ws
+                self._worksheet_cache[self.CHAT_LOGS_TAB] = ws
+                return ws
+            if hasattr(self._spreadsheet, "add_worksheet"):
+                ws = self._spreadsheet.add_worksheet(
+                    title=self.CHAT_LOGS_TAB,
+                    rows="2000",
+                    cols=str(len(self.CHAT_LOGS_HEADERS)),
+                )
+                ws.append_row(self.CHAT_LOGS_HEADERS, value_input_option="USER_ENTERED")
+                self._worksheet_cache[self.CHAT_LOGS_TAB] = ws
+                return ws
+            raise
+
+    def log_whatsapp_message(
+        self,
+        phone: str,
+        customer_name: str,
+        direction: str,
+        sender_type: str,
+        message_text: str,
+        media_info: str = "",
+    ) -> Dict[str, Any]:
+        """
+        Append an inbound or outbound WhatsApp message to the `Chat_Logs` worksheet tab.
+        Auto-creates `Chat_Logs` if missing.
+        """
+        from datetime import timezone as dt_timezone
+
+        normalized_phone = re.sub(r"\D", "", str(phone or "")) or str(phone or "").strip()
+        if normalized_phone.startswith("0") and len(normalized_phone) == 11:
+            normalized_phone = "92" + normalized_phone[1:]
+        elif normalized_phone.startswith("0092"):
+            normalized_phone = "92" + normalized_phone[4:]
+
+        timestamp = datetime.now(dt_timezone.utc).isoformat()
+        clean_name = str(customer_name or "").strip() or normalized_phone
+        clean_dir = str(direction or "INBOUND").strip().upper()
+        clean_sender = str(sender_type or "Customer").strip()
+        clean_msg = str(message_text or "").strip()
+        clean_media = str(media_info or "").strip()
+
+        row_values = [
+            timestamp,
+            normalized_phone,
+            clean_name,
+            clean_dir,
+            clean_sender,
+            clean_msg,
+            clean_media,
+        ]
+
+        with self._lock:
+            ws = self._get_or_create_chat_logs_worksheet()
+            self._execute_with_retry(
+                "append to Chat_Logs",
+                ws.append_row,
+                row_values,
+                value_input_option="USER_ENTERED",
+            )
+            self._cache.pop(self.CHAT_LOGS_TAB, None)
+
+        return {
+            "timestamp": timestamp,
+            "phone": normalized_phone,
+            "customer_name": clean_name,
+            "direction": clean_dir,
+            "sender_type": clean_sender,
+            "message_text": clean_msg,
+            "media_info": clean_media,
+        }
+
+    def fetch_whatsapp_conversations(self) -> List[Dict[str, Any]]:
+        """
+        Read `Chat_Logs` and group messages by Phone (sorted by latest activity first).
+        Returns conversations with phone, customer_name, last_message, last_timestamp,
+        unread_count, and full chronological messages array.
+        """
+        now = time.time()
+        all_rows: List[List[str]] = []
+
+        if self.CHAT_LOGS_TAB in self._cache:
+            ts, cached_rows = self._cache[self.CHAT_LOGS_TAB]
+            if now - ts < self._cache_ttl:
+                raw_records = [dict(r) for r in cached_rows]
+            else:
+                raw_records = None
+        else:
+            raw_records = None
+
+        if raw_records is None:
+            try:
+                ws = self._get_or_create_chat_logs_worksheet()
+                all_rows = ws.get_all_values()
+            except Exception as exc:
+                logger.warning("Failed to read Chat_Logs: %s", exc)
+                return []
+
+            if len(all_rows) <= 1:
+                self._cache[self.CHAT_LOGS_TAB] = (now, [])
+                return []
+
+            headers = [str(h).strip().lower() for h in all_rows[0]]
+            header_idx = {h: i for i, h in enumerate(headers) if h}
+            raw_records = []
+            for row in all_rows[1:]:
+                def _get(col: str, default_idx: int) -> str:
+                    idx = header_idx.get(col, default_idx)
+                    return str(row[idx]).strip() if idx < len(row) else ""
+
+                phone_val = _get("phone", 1)
+                msg_val = _get("message_text", 5)
+                if not phone_val and not msg_val:
+                    continue
+                raw_records.append({
+                    "timestamp": _get("timestamp", 0),
+                    "phone": phone_val,
+                    "customer_name": _get("customer_name", 2),
+                    "direction": _get("direction", 3).upper() or "INBOUND",
+                    "sender_type": _get("sender_type", 4) or "Customer",
+                    "message_text": msg_val,
+                    "media_info": _get("media_info", 6),
+                })
+            self._cache[self.CHAT_LOGS_TAB] = (now, raw_records)
+
+        # Build phone -> customer name lookup from Customers sheet if needed
+        known_names: Dict[str, str] = {}
+        try:
+            for cust in self.read_records("Customers"):
+                cphone = re.sub(r"\D", "", str(cust.get("phone", "")))
+                if cphone.startswith("0") and len(cphone) == 11:
+                    cphone = "92" + cphone[1:]
+                cname = str(cust.get("name", "")).strip()
+                if cphone and cname:
+                    known_names[cphone] = cname
+        except Exception:
+            pass
+
+        grouped: Dict[str, Dict[str, Any]] = {}
+        for rec in raw_records:
+            raw_phone = str(rec.get("phone", "")).strip()
+            phone_key = re.sub(r"\D", "", raw_phone) or raw_phone
+            if phone_key.startswith("0") and len(phone_key) == 11:
+                phone_key = "92" + phone_key[1:]
+            if not phone_key:
+                continue
+
+            if phone_key not in grouped:
+                grouped[phone_key] = {
+                    "phone": phone_key,
+                    "customer_name": known_names.get(phone_key, phone_key),
+                    "last_message": "",
+                    "last_timestamp": "",
+                    "unread_count": 0,
+                    "messages": [],
+                }
+
+            conv = grouped[phone_key]
+            rec_name = str(rec.get("customer_name", "")).strip()
+            if rec_name and rec_name != phone_key and not rec_name.isdigit():
+                conv["customer_name"] = rec_name
+            elif phone_key in known_names:
+                conv["customer_name"] = known_names[phone_key]
+
+            msg_item = {
+                "timestamp": rec.get("timestamp", ""),
+                "phone": phone_key,
+                "customer_name": conv["customer_name"],
+                "direction": rec.get("direction", "INBOUND"),
+                "sender_type": rec.get("sender_type", "Customer"),
+                "message_text": rec.get("message_text", ""),
+                "media_info": rec.get("media_info", ""),
+            }
+            conv["messages"].append(msg_item)
+
+        conversations: List[Dict[str, Any]] = []
+        for conv in grouped.values():
+            conv["messages"].sort(key=lambda m: str(m.get("timestamp", "")))
+            if conv["messages"]:
+                last = conv["messages"][-1]
+                conv["last_message"] = last["message_text"] or last["media_info"] or ""
+                conv["last_timestamp"] = last["timestamp"]
+
+            # Trailing consecutive INBOUND messages awaiting manager/bot reply
+            unread = 0
+            for m in reversed(conv["messages"]):
+                if m["direction"] == "INBOUND":
+                    unread += 1
+                else:
+                    break
+            conv["unread_count"] = unread
+            conversations.append(conv)
+
+        conversations.sort(key=lambda c: str(c.get("last_timestamp", "")), reverse=True)
+        return conversations
+
+    # --------------------------------------------------------------------------
     # Append Record
     # --------------------------------------------------------------------------
     def append_record(self, tab_name: str, record_data: Dict[str, Any]) -> None:
@@ -562,8 +916,11 @@ class GoogleSheetsService:
         with self._lock:
             worksheet, logical_to_col, row1_headers = self.validate_tab_and_headers(tab_name)
 
-            # Build a reverse lookup from 0-based col index to logical field
-            col_to_logical: Dict[int, str] = {col_idx: log_field for log_field, col_idx in logical_to_col.items()}
+            # Build a reverse lookup from 0-based col index to logical field (preserve first/required mapping)
+            col_to_logical: Dict[int, str] = {}
+            for log_field, col_idx in logical_to_col.items():
+                if col_idx not in col_to_logical:
+                    col_to_logical[col_idx] = log_field
 
             row_values: List[str] = []
             for col_idx in range(len(row1_headers)):
@@ -661,3 +1018,27 @@ class GoogleSheetsService:
 
 # Global Google Sheets Service singleton
 sheets_service = GoogleSheetsService()
+
+
+def log_whatsapp_message(
+    phone: str,
+    customer_name: str,
+    direction: str,
+    sender_type: str,
+    message_text: str,
+    media_info: str = "",
+) -> Dict[str, Any]:
+    """Module-level helper delegating to sheets_service.log_whatsapp_message."""
+    return sheets_service.log_whatsapp_message(
+        phone=phone,
+        customer_name=customer_name,
+        direction=direction,
+        sender_type=sender_type,
+        message_text=message_text,
+        media_info=media_info,
+    )
+
+
+def fetch_whatsapp_conversations() -> List[Dict[str, Any]]:
+    """Module-level helper delegating to sheets_service.fetch_whatsapp_conversations."""
+    return sheets_service.fetch_whatsapp_conversations()

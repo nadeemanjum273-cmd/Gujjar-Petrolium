@@ -15,6 +15,8 @@ import {
   OverdueReportResponse,
   PumpFinancialSummary,
   APIResponse,
+  WhatsAppConversation,
+  WhatsAppManualReplyResponse,
 } from '@/types';
 
 const API_BASE_URL = process.env.NEXT_PUBLIC_BACKEND_URL || 'http://localhost:8000';
@@ -226,4 +228,12 @@ export const api = {
 
   // Audit Logs
   getAuditLogs: () => fetchAPI<AuditLog[]>('/audit'),
+
+  // Live WhatsApp Chats (Human Takeover)
+  getWhatsAppChats: () => fetchAPI<WhatsAppConversation[]>('/admin/whatsapp-chats'),
+  sendWhatsAppReply: (phone: string, message: string) =>
+    fetchAPI<WhatsAppManualReplyResponse>('/admin/whatsapp-reply', {
+      method: 'POST',
+      body: JSON.stringify({ phone, message }),
+    }),
 };

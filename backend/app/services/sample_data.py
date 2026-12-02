@@ -389,3 +389,30 @@ SAMPLE_AUDIT_LOGS: List[AuditLog] = [
         timestamp=NOW - timedelta(days=20),
     ),
 ]
+
+SAMPLE_FUEL_RATES = [
+    {
+        "fuel_type": "Super Petrol",
+        "fuel_type_ur": "سپر پیٹرول",
+        "rate_pkr": "280.00",
+        "unit": "Liter",
+        "status": "Available",
+        "updated_at": NOW.isoformat(),
+    },
+    {
+        "fuel_type": "High Speed Diesel (HSD)",
+        "fuel_type_ur": "ہائی اسپیڈ ڈیزل",
+        "rate_pkr": "285.00",
+        "unit": "Liter",
+        "status": "Available",
+        "updated_at": NOW.isoformat(),
+    },
+    {
+        "fuel_type": "Mobil Oil (Lubricant)",
+        "fuel_type_ur": "موبل آئل",
+        "rate_pkr": "950.00",
+        "unit": "Liter",
+        "status": "In Stock",
+        "updated_at": NOW.isoformat(),
+    },
+]

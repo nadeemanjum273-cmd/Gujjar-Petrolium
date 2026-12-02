@@ -10,6 +10,10 @@
       "destination": "/api/index.py"
     },
     {
+      "source": "/api/admin/(.*)",
+      "destination": "/api/index.py"
+    },
+    {
       "source": "/api/v1/(.*)",
       "destination": "/api/index.py"
     },

@@ -237,3 +237,33 @@ export interface ErrorResponse {
   success: false;
   error: ErrorDetail;
 }
+
+export type ChatDirection = 'INBOUND' | 'OUTBOUND';
+export type ChatSenderType = 'Customer' | 'AI_Bot' | 'Admin_Manual';
+
+export interface WhatsAppChatMessage {
+  timestamp: string;
+  phone: string;
+  customer_name: string;
+  direction: ChatDirection;
+  sender_type: ChatSenderType | string;
+  message_text: string;
+  media_info?: string;
+}
+
+export interface WhatsAppConversation {
+  phone: string;
+  customer_name: string;
+  last_message: string;
+  last_timestamp: string;
+  unread_count: number;
+  messages: WhatsAppChatMessage[];
+}
+
+export interface WhatsAppManualReplyResponse {
+  phone: string;
+  customer_name: string;
+  wamid?: string;
+  dry_run: boolean;
+  logged_message: WhatsAppChatMessage;
+}

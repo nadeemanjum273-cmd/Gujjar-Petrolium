@@ -36,6 +36,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     { label: t('navInvoices'), href: '/invoices', icon: Receipt },
     { label: t('navNewTransaction'), href: '/transactions/new', icon: PlusCircle },
     { label: t('navReports'), href: '/reports/overdue', icon: FileText },
+    { label: t('navLiveChats'), href: '/whatsapp-chats', icon: MessageSquare },
     { label: t('navReminders'), href: '/reminders', icon: MessageSquare },
     { label: t('navSettings'), href: '/settings', icon: Settings },
     { label: t('navAudit'), href: '/audit', icon: ShieldCheck },

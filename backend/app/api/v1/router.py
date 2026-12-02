@@ -15,6 +15,7 @@ from app.api.v1.endpoints import (
     audit,
     reports,
     webhook,
+    admin_whatsapp,
 )
 
 api_router = APIRouter()
@@ -30,3 +31,4 @@ api_router.include_router(settings.router)
 api_router.include_router(audit.router)
 api_router.include_router(reports.router)
 api_router.include_router(webhook.router)
+api_router.include_router(admin_whatsapp.router)

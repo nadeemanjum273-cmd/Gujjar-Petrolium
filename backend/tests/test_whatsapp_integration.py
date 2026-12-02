@@ -472,7 +472,8 @@ def test_webhook_live_assistant_replies_via_graph_api(client, monkeypatch):
         ("wamid.IN_RATE_URDU", "923000000001", "آج پیٹرول اور ڈیزل کا ریٹ بتائیں", "285.00"),
         ("wamid.IN_KHATA_ROMAN", "923000000001", "Bhai mera khata aur baqaya kitna hai?", "Mojooda Baqaya"),
         ("wamid.IN_KHATA_URDU", "923000000001", "میرا کھاتہ اور بقایا بتائیں", "موجودہ بقایا"),
-        ("wamid.IN_STATION", "923000000001", "Pump ki location aur bank account number bhejein", "Kot Gujjran"),
+        ("wamid.IN_STATION", "923000000001", "Pump ki location aur timing kya hai?", "Kot Gujjran"),
+        ("wamid.IN_BANK", "923000000001", "Mujhe bank account number aur payment details bhejein", "PK44MEZN"),
     ]
 
     with patch.object(whatsapp_service._session, "post", return_value=mock_resp) as mock_post:
@@ -520,4 +521,214 @@ def test_webhook_live_assistant_replies_via_graph_api(client, monkeypatch):
             assert expected_snippet in sent_json["text"]["body"]
 
         assert mock_post.call_count == len(test_cases)
+
+
+# 16. Vehicle / Khata / Fueling lookup (Found vs Not Found + strict bank restriction)
+def test_webhook_vehicle_fueling_and_strict_bank_rules(client, monkeypatch):
+    monkeypatch.setattr(settings, "MESSAGING_MODE", MessagingMode.LIVE)
+    monkeypatch.setattr(settings, "WHATSAPP_REPLY_ONLY", True)
+
+    mock_resp = MagicMock()
+    mock_resp.status_code = 200
+    mock_resp.json.return_value = {"messages": [{"id": "wamid.REPLY_VEH"}]}
+
+    def _send_webhook(msg_id: str, from_phone: str, text_body: str):
+        payload = {
+            "object": "whatsapp_business_account",
+            "entry": [
+                {
+                    "id": "WABA_ID",
+                    "changes": [
+                        {
+                            "field": "messages",
+                            "value": {
+                                "messaging_product": "whatsapp",
+                                "metadata": {"display_phone_number": "923009998888"},
+                                "messages": [
+                                    {
+                                        "from": from_phone,
+                                        "id": msg_id,
+                                        "timestamp": "1729853000",
+                                        "type": "text",
+                                        "text": {"body": text_body},
+                                    }
+                                ],
+                            },
+                        }
+                    ],
+                }
+            ],
+        }
+        raw = json.dumps(payload).encode("utf-8")
+        return client.post(
+            "/webhook",
+            content=raw,
+            headers={"Content-Type": "application/json", "X-Hub-Signature-256": _sign_payload(raw)},
+        )
+
+    with patch.object(whatsapp_service._session, "post", return_value=mock_resp) as mock_post:
+        # Case A: New vehicle GAL 73937 (exact bug reproduction prompt) -> NOT Found, NO bank details
+        resp_new = _send_webhook(
+            "wamid.NADEEM_GAL73937",
+            "923007776655",
+            "Mra name nadeem ha ,tracker fueling krwni ha vehicle GAL 73937 number",
+        )
+        assert resp_new.status_code == 200
+        reply_new = mock_post.call_args.kwargs["json"]["text"]["body"]
+        assert "Nadeem" in reply_new
+        assert "GAL 73937" in reply_new
+        assert "Khata record mein maujood nahi hai" in reply_new
+        assert "Kitne liter Diesel/Petrol chahiye?" in reply_new
+        assert "PK44MEZN" not in reply_new
+        assert "PK60HABB" not in reply_new
+
+        # Case B: Existing registered vehicle GLT-4412 -> Found with balance, limit, last fueling
+        resp_existing = _send_webhook(
+            "wamid.TARIQ_GLT4412",
+            "923007776655",
+            "Vehicle GLT-4412 diesel fueling karwani hai",
+        )
+        assert resp_existing.status_code == 200
+        reply_existing = mock_post.call_args.kwargs["json"]["text"]["body"]
+        assert "CUST-001" in reply_existing
+        assert "Chaudhry Tariq Gujjar" in reply_existing
+        assert "Credit Limit" in reply_existing
+        assert "Last Fueling" in reply_existing
+        assert "Aaj kitne liter Diesel ya Petrol chahiye?" in reply_existing
+        assert "PK44MEZN" not in reply_existing
+
+        # Case C: Station location query does NOT leak bank accounts
+        resp_loc = _send_webhook(
+            "wamid.LOC_ONLY",
+            "923007776655",
+            "Pump location kahan hai?",
+        )
+        assert resp_loc.status_code == 200
+        reply_loc = mock_post.call_args.kwargs["json"]["text"]["body"]
+        assert "Kot Gujjran" in reply_loc
+        assert "PK44MEZN" not in reply_loc
+
+
+# 17. Payment slip image/PDF processing -> Meta media download + Gemini Vision -> Payment_Slips
+def test_payment_slip_gemini_vision_and_sheet_logging(monkeypatch):
+    monkeypatch.setattr(settings, "MESSAGING_MODE", MessagingMode.LIVE)
+    monkeypatch.setattr(settings, "WHATSAPP_REPLY_ONLY", True)
+
+    mock_media = (b"fake-image-bytes", "image/jpeg")
+    extracted_vision = {
+        "amount_pkr": "25000.00",
+        "bank_name": "Meezan Bank",
+        "transaction_id": "TID-99887766",
+        "extraction_source": "gemini_vision",
+    }
+    mock_post_resp = MagicMock()
+    mock_post_resp.status_code = 200
+    mock_post_resp.json.return_value = {"messages": [{"id": "wamid.SLIP_ACK"}]}
+
+    media_msg = {
+        "from": "923000000001",
+        "id": "wamid.SLIP_IMG_001",
+        "timestamp": "1729854000",
+        "type": "image",
+        "image": {"id": "media_slip_001", "mime_type": "image/jpeg", "caption": "Bill payment slip"},
+    }
+
+    with (
+        patch.object(whatsapp_service, "download_media", return_value=mock_media),
+        patch("app.services.assistant_service.gemini_vision_service.extract_payment_slip", return_value=extracted_vision),
+        patch.object(whatsapp_service._session, "post", return_value=mock_post_resp) as mock_post,
+    ):
+        res = whatsapp_service.process_inbound_message(media_msg)
+
+    assert res["action"] == "RECEIPT_QUEUED"
+    assert res["extracted"]["amount_pkr"] == "25000.00"
+    assert res["extracted"]["bank_name"] == "Meezan Bank"
+    assert res["extracted"]["transaction_id"] == "TID-99887766"
+
+    slips = sheets_service.read_records("Payment_Slips")
+    slip = next((s for s in slips if s.get("id") == res["receipt_id"]), None)
+    assert slip is not None
+    assert slip["status"] == "Pending Verification"
+    assert slip["amount_pkr"] == "25000.00"
+    assert slip["bank_name"] == "Meezan Bank"
+    assert slip["tid"] == "TID-99887766"
+
+    sent_body = mock_post.call_args.kwargs["json"]["text"]["body"]
+    assert "25,000.00" in sent_body
+    assert "Meezan Bank" in sent_body
+    assert "TID-99887766" in sent_body
+    assert "Pending Verification" in sent_body
+
+
+# 18. Live WhatsApp Chat Viewer: Webhook Auto-Logging & Admin Manual Reply
+def test_chat_logs_and_admin_takeover_endpoints(client, monkeypatch):
+    monkeypatch.setattr(settings, "MESSAGING_MODE", MessagingMode.LIVE)
+    monkeypatch.setattr(settings, "WHATSAPP_REPLY_ONLY", True)
+
+    mock_resp = MagicMock()
+    mock_resp.status_code = 200
+    mock_resp.json.return_value = {"messages": [{"id": "wamid.CHAT_OUT_01"}]}
+
+    inbound_payload = {
+        "object": "whatsapp_business_account",
+        "entry": [
+            {
+                "id": "WABA_ID",
+                "changes": [
+                    {
+                        "field": "messages",
+                        "value": {
+                            "messaging_product": "whatsapp",
+                            "metadata": {"display_phone_number": "923009998888"},
+                            "contacts": [
+                                {"wa_id": "923111223344", "profile": {"name": "Bilal Gujjar"}}
+                            ],
+                            "messages": [
+                                {
+                                    "from": "923111223344",
+                                    "id": "wamid.CHAT_IN_01",
+                                    "timestamp": "1729855000",
+                                    "type": "text",
+                                    "text": {"body": "Aaj diesel ka rate kya hai?"},
+                                }
+                            ],
+                        },
+                    }
+                ],
+            }
+        ],
+    }
+    raw = json.dumps(inbound_payload).encode("utf-8")
+
+    with patch.object(whatsapp_service._session, "post", return_value=mock_resp):
+        wh_resp = client.post(
+            "/webhook",
+            content=raw,
+            headers={"Content-Type": "application/json", "X-Hub-Signature-256": _sign_payload(raw)},
+        )
+        assert wh_resp.status_code == 200
+
+        # Admin sends manual takeover reply
+        headers = {"X-Dev-Manager-Secret": settings.ADMIN_SESSION_SECRET}
+        reply_resp = client.post(
+            "/api/admin/whatsapp-reply",
+            json={"phone": "923111223344", "message": "Bilal sahab, tanki full karne ke liye pump aa jayein."},
+            headers=headers,
+        )
+        assert reply_resp.status_code == 200
+        assert reply_resp.json()["data"]["wamid"] == "wamid.CHAT_OUT_01"
+
+    # Fetch grouped conversations
+    headers = {"X-Dev-Manager-Secret": settings.ADMIN_SESSION_SECRET}
+    chats_resp = client.get("/api/admin/whatsapp-chats", headers=headers)
+    assert chats_resp.status_code == 200
+    conversations = chats_resp.json()["data"]
+    conv = next((c for c in conversations if c["phone"] == "923111223344"), None)
+    assert conv is not None
+    assert conv["customer_name"] == "Bilal Gujjar"
+    sender_types = [m["sender_type"] for m in conv["messages"]]
+    assert sender_types == ["Customer", "AI_Bot", "Admin_Manual"]
+    assert conv["unread_count"] == 0
+
+
 

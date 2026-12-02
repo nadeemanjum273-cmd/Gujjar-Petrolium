@@ -1,10 +1,10 @@
 """
-Gujjar Petrolium Kot Gujjran — WhatsApp Conversational Assistant Service.
-Handles inbound customer messages in natural Urdu and Roman Urdu for:
-- Fuel rates (Super Petrol, High Speed Diesel, Mobil Oil)
-- Customer credit / khata inquiries (strictly authenticated by registered phone)
-- Station info (location, 24/7 timings, manager contact, bank payment accounts)
-- Opt-out / Opt-in (STOP / START) and payment receipt slip intake
+Gujjar Petrolium Kot Gujjran — Smart Intent & Khata Lookup Assistant Service.
+Follows the strict conversation decision tree in natural Urdu and Roman Urdu:
+  (a) Vehicle / Khata / Fueling Queries (extracts vehicle plate, account ID, or name -> Sheet lookup)
+  (b) Live Fuel Rates Inquiry (reads Fuel_Rates tab in Google Sheets with safe defaults)
+  (c) Bank Account / Payment Details (ONLY when explicitly requested)
+  (d) Payment Slip Image / PDF Processing (Meta Graph media download -> Gemini Vision -> Payment_Slips tab)
 """
 
 import re
@@ -12,13 +12,14 @@ import uuid
 import logging
 from datetime import datetime
 from decimal import Decimal
-from typing import Any, Dict, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from app.core.config import settings
-from app.core.constants import CustomerStatus, ReceiptStatus, AuditAction
+from app.core.constants import CustomerStatus, ReceiptStatus, AuditAction, TransactionType
 from app.services.sheets import sheets_service
 from app.services.customer_service import customer_service
 from app.services.ledger_service import ledger_service
+from app.services.gemini_service import gemini_vision_service
 from app.services.sample_data import SAMPLE_SETTINGS
 
 logger = logging.getLogger(__name__)
@@ -28,8 +29,24 @@ _URDU_SCRIPT_RE = re.compile(r"[\u0600-\u06FF\u0750-\u077F\uFB50-\uFDFF\uFE70-\u
 _STOP_LATIN_RE = re.compile(r"\b(stop|unsubscribe|opt[\s-]?out|band\s+karo|band\s+kardo|roko)\b", re.IGNORECASE)
 _START_LATIN_RE = re.compile(r"\b(start|subscribe|opt[\s-]?in|shuru|chalu|on\s+karo)\b", re.IGNORECASE)
 
+# Explicit-only bank account / payment details trigger
+_BANK_LATIN_RE = re.compile(
+    r"\b("
+    r"bank\s*account|bank\s*details?|bank\s*info|account\s*number|account\s*no|acct\s*no|"
+    r"iban|payment\s*details?|payment\s*method|payment\s*account|"
+    r"meezan|hbl|raast|jazz\s*cash|easy\s*paisa|"
+    r"pay\s+(?:my\s+)?bill|bill\s+pay|payment\s+karni|bill\s+jama|paise\s+bhejn[ea]"
+    r")\b",
+    re.IGNORECASE,
+)
+
+# Vehicle / Khata / Fueling intents
 _KHATA_LATIN_RE = re.compile(
     r"\b(ledger|khata|khaata|udhar|udhaar|udhhar|balance|bal|hisab|hisaab|baqaya|baqya|baqi|due|dues|credit|limit|statement|outstanding|payable|kharcha)\b",
+    re.IGNORECASE,
+)
+_FUELING_LATIN_RE = re.compile(
+    r"\b(fueling|fuelling|refuel|refueling|krwni|karwani|karwana|dalwana|dalwani|bharwana|bharwani|chahiye|chaiye|tracker|tractor|harvester|truck|gaari|gari|vehicle|tanki|tank)\b",
     re.IGNORECASE,
 )
 _RATE_LATIN_RE = re.compile(
@@ -37,11 +54,13 @@ _RATE_LATIN_RE = re.compile(
     re.IGNORECASE,
 )
 _EXPLICIT_RATE_LATIN_RE = re.compile(
-    r"\b(rate|rates|price|prices|qeemat|qimat|kimat|bhav|bhaw|kitne\s+ka|kitny\s+ka)\b",
+    r"\b(rate|rates|price|prices|qeemat|qimat|kimat|bhav|bhaw|kitne\s+ka|kitny\s+ka|kya\s+rate|kia\s+rate)\b",
     re.IGNORECASE,
 )
+
+# Station info (location, timings, manager contact — WITHOUT bank details)
 _STATION_LATIN_RE = re.compile(
-    r"\b(station|pump|location|address|map|directions|kahan|kidhar|timing|timings|hours|open|close|khula|contact|phone|number|manager|asad|bank|iban|meezan|hbl|jazzcash|easypaisa|raast|info|details|about|maloomat)\b",
+    r"\b(location|address|map|directions|kahan|kidhar|timing|timings|hours|open|close|khula|contact|manager|asad|pump\s+info|station\s+info)\b",
     re.IGNORECASE,
 )
 _HELP_LATIN_RE = re.compile(r"\b(help|menu|commands|madad|guide|options)\b", re.IGNORECASE)
@@ -50,14 +69,65 @@ _GREETING_LATIN_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Entity extraction regexes
+_ACCOUNT_ID_RE = re.compile(r"\b(CUST-\d{1,5})\b", re.IGNORECASE)
+_VEHICLE_RE = re.compile(r"\b([A-Za-z]{2,7})[\s-]?(\d{2,5})\b")
+_VEHICLE_PREFIX_STOPWORDS = {"PKR", "USD", "CUST", "RCPT", "TXN", "REM", "AUD", "SLIP", "WAMID", "HTTP", "HTTPS"}
+_NAME_EXTRACT_RE = re.compile(
+    r"(?:mra\s+name|mera\s+name|mera\s+naam|my\s+name\s+is|name\s+is|naam)\s+([A-Za-z\u0600-\u06FF]{2,25}(?:\s+[A-Za-z\u0600-\u06FF]{2,25})?)",
+    re.IGNORECASE,
+)
+_NAME_TRAILING_STOPWORDS = {"ha", "hai", "he", "hun", "hoon", "hy", "sahab", "sb", "from", "and", "or", "tracker", "tractor", "vehicle"}
+
 
 def is_urdu_script(text: str) -> bool:
     """Return True if the message contains Urdu/Arabic script characters."""
     return bool(_URDU_SCRIPT_RE.search(text or ""))
 
 
-def _contains_any(text: str, terms: tuple[str, ...]) -> bool:
+def _contains_any(text: str, terms: Tuple[str, ...]) -> bool:
     return any(term in text for term in terms)
+
+
+def _normalize_plate(plate: str) -> str:
+    return re.sub(r"[^A-Za-z0-9]", "", plate or "").upper()
+
+
+def extract_vehicle_numbers(text: str) -> List[str]:
+    """Extract Pakistani vehicle plate numbers such as 'GAL 73937', 'GLT-4412', 'Tractor-04'."""
+    found: List[str] = []
+    seen_norm = set()
+    for match in _VEHICLE_RE.finditer(text or ""):
+        prefix = match.group(1)
+        digits = match.group(2)
+        if prefix.upper() in _VEHICLE_PREFIX_STOPWORDS:
+            continue
+        display = f"{prefix.upper()} {digits}" if " " in match.group(0) else f"{prefix.upper()}-{digits}" if "-" in match.group(0) else f"{prefix.upper()} {digits}"
+        norm = _normalize_plate(display)
+        if norm not in seen_norm:
+            seen_norm.add(norm)
+            found.append(display)
+    return found
+
+
+def extract_account_id(text: str) -> Optional[str]:
+    m = _ACCOUNT_ID_RE.search(text or "")
+    return m.group(1).upper() if m else None
+
+
+def extract_customer_name(text: str) -> Optional[str]:
+    m = _NAME_EXTRACT_RE.search(text or "")
+    if not m:
+        return None
+    words = m.group(1).strip().split()
+    cleaned = []
+    for w in words:
+        if w.lower() in _NAME_TRAILING_STOPWORDS:
+            break
+        cleaned.append(w)
+    if not cleaned:
+        return None
+    return " ".join(w.capitalize() if w.isascii() else w for w in cleaned)
 
 
 def _get_settings_map() -> Dict[str, str]:
@@ -83,25 +153,47 @@ def _format_rate(raw_value: Optional[str], fallback: str) -> str:
 
 
 def get_fuel_rates(settings_map: Optional[Dict[str, str]] = None) -> Dict[str, str]:
-    """Fetch current fuel rates from Settings sheet with safe defaults."""
-    smap = settings_map if settings_map is not None else _get_settings_map()
-    petrol = _format_rate(
-        smap.get("petrol_rate") or smap.get("super_petrol_rate") or smap.get("petrol_price"),
-        settings.DEFAULT_PETROL_RATE_PKR,
-    )
-    diesel = _format_rate(
-        smap.get("diesel_rate") or smap.get("hsd_rate") or smap.get("diesel_price"),
-        settings.DEFAULT_DIESEL_RATE_PKR,
-    )
-    mobil = _format_rate(
-        smap.get("mobil_rate") or smap.get("mobil_oil_rate") or smap.get("lubricant_rate"),
-        settings.DEFAULT_MOBIL_RATE_PKR,
-    )
-    return {
-        "petrol": petrol,
-        "diesel": diesel,
-        "mobil": mobil,
+    """
+    Fetch live fuel rates from `Fuel_Rates` tab in Google Sheets.
+    Falls back gracefully to `Settings` tab and configured defaults if `Fuel_Rates` is empty/absent.
+    """
+    rates = {
+        "petrol": _format_rate(None, settings.DEFAULT_PETROL_RATE_PKR),
+        "diesel": _format_rate(None, settings.DEFAULT_DIESEL_RATE_PKR),
+        "mobil": _format_rate(None, settings.DEFAULT_MOBIL_RATE_PKR),
     }
+
+    # 1. Primary source: Fuel_Rates tab
+    fuel_rows = sheets_service.read_optional_records("Fuel_Rates")
+    if fuel_rows:
+        for row in fuel_rows:
+            ftype = str(row.get("fuel_type") or row.get("item") or row.get("name") or "").lower()
+            raw_rate = row.get("rate_pkr") or row.get("rate") or row.get("price_pkr") or row.get("price")
+            if not raw_rate:
+                continue
+            if "petrol" in ftype or "super" in ftype:
+                rates["petrol"] = _format_rate(str(raw_rate), rates["petrol"])
+            elif "diesel" in ftype or "hsd" in ftype:
+                rates["diesel"] = _format_rate(str(raw_rate), rates["diesel"])
+            elif "mobil" in ftype or "lubricant" in ftype or "oil" in ftype:
+                rates["mobil"] = _format_rate(str(raw_rate), rates["mobil"])
+        return rates
+
+    # 2. Fallback: Settings sheet
+    smap = settings_map if settings_map is not None else _get_settings_map()
+    rates["petrol"] = _format_rate(
+        smap.get("petrol_rate") or smap.get("super_petrol_rate") or smap.get("petrol_price"),
+        rates["petrol"],
+    )
+    rates["diesel"] = _format_rate(
+        smap.get("diesel_rate") or smap.get("hsd_rate") or smap.get("diesel_price"),
+        rates["diesel"],
+    )
+    rates["mobil"] = _format_rate(
+        smap.get("mobil_rate") or smap.get("mobil_oil_rate") or smap.get("lubricant_rate"),
+        rates["mobil"],
+    )
+    return rates
 
 
 def get_station_metadata(settings_map: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
@@ -109,7 +201,7 @@ def get_station_metadata(settings_map: Optional[Dict[str, str]] = None) -> Dict[
     smap = settings_map if settings_map is not None else _get_settings_map()
     contact_phone = smap.get("contact_phone", "").strip()
     if not contact_phone or contact_phone == "+923000000000":
-        contact_phone = smap.get("manager_phone", "").strip() or "پمپ آفس / منیجر"
+        contact_phone = smap.get("manager_phone", "").strip() or "Pump Office / Manager"
 
     return {
         "business_name": smap.get("business_name") or settings.BUSINESS_NAME,
@@ -138,44 +230,51 @@ def _build_fuel_rates_reply(rates: Dict[str, str], urdu: bool) -> str:
         f"• Super Petrol: PKR {rates['petrol']} / Liter\n"
         f"• High Speed Diesel (HSD): PKR {rates['diesel']} / Liter\n"
         f"• Mobil Oil (Lubricant): PKR {rates['mobil']} / Liter\n\n"
-        f"Miyaari aur poora paimana fuel 24 ghante dastiyab hai. Khata check karne ke liye 'KHATA' likhein."
+        f"Miyaari aur poora paimana fuel 24 ghante dastiyab hai. Khata check karne ke liye apna gaari number ya 'KHATA' likhein."
+    )
+
+
+def _build_bank_details_reply(info: Dict[str, Any], urdu: bool) -> str:
+    banks_lines_ur = [
+        f"• {acct.bank_name_ur or acct.bank_name}: `{acct.account_number}` ({acct.account_title})"
+        for acct in info["bank_accounts"]
+    ]
+    banks_lines_roman = [
+        f"• {acct.bank_name}: `{acct.account_number}` ({acct.account_title})"
+        for acct in info["bank_accounts"]
+    ]
+
+    if urdu:
+        return (
+            f"🏦 *{info['business_name_ur']} — بینک ادائیگی کی تفصیلات:*\n"
+            + "\n".join(banks_lines_ur)
+            + "\n\nادائیگی کے بعد رسید کی تصویر یا PDF اسی واٹس ایپ پر بھیج دیں تاکہ تصدیق ہو سکے۔ شکریہ!"
+        )
+    return (
+        f"🏦 *{info['business_name']} — Bank Payment Details:*\n"
+        + "\n".join(banks_lines_roman)
+        + "\n\nPayment karne ke baad slip ki photo ya PDF isi WhatsApp par bhej dein taake tasdeeq ho sake. Shukriya!"
     )
 
 
 def _build_station_info_reply(info: Dict[str, Any], urdu: bool) -> str:
-    banks_lines_ur = []
-    banks_lines_roman = []
-    for acct in info["bank_accounts"]:
-        banks_lines_ur.append(f"  - {acct.bank_name_ur or acct.bank_name}: `{acct.account_number}` ({acct.account_title})")
-        banks_lines_roman.append(f"  - {acct.bank_name}: `{acct.account_number}` ({acct.account_title})")
-
+    """Station location, timings, and manager contact (intentionally excludes bank account numbers)."""
     if urdu:
-        contact_line = info["contact_phone"]
         return (
             f"📍 *{info['business_name_ur']}*\n"
             f"• مقام: {info['location_ur']}\n"
             f"• اوقاتِ کار: {info['timings_ur']}\n"
             f"• مجاز منیجر: {info['manager_name']}\n"
-            f"• رابطہ: {contact_line}\n\n"
-            f"🏦 *بینک ادائیگی کے اکاؤنٹس:*\n"
-            + "\n".join(banks_lines_ur)
-            + "\n\nادائیگی کے بعد رسید کی تصویر یا PDF اسی نمبر پر بھیجیں۔ شکریہ!"
+            f"• رابطہ: {info['contact_phone']}\n\n"
+            f"فیول ریٹس کے لیے 'ریٹ' یا کھاتہ چیک کرنے کے لیے گاڑی نمبر لکھیں۔"
         )
-
-    contact_line = (
-        info["contact_phone"]
-        if info["contact_phone"] != "پمپ آفس / منیجر"
-        else "Pump Office / Manager se rabta karein"
-    )
     return (
         f"📍 *{info['business_name']}*\n"
         f"• Location: {info['location']}\n"
         f"• Timings: {info['timings_en']}\n"
         f"• Manager: {info['manager_name']}\n"
-        f"• Contact: {contact_line}\n\n"
-        f"🏦 *Bank Payment Accounts:*\n"
-        + "\n".join(banks_lines_roman)
-        + "\n\nPayment karne ke baad slip ki photo ya PDF isi WhatsApp par bhej dein. Shukriya!"
+        f"• Contact: {info['contact_phone']}\n\n"
+        f"Fuel rates ke liye 'Petrol rate' ya khata check karne ke liye apna gaari number likhein."
     )
 
 
@@ -189,11 +288,11 @@ def _build_help_reply(urdu: bool, greeting: bool = False) -> str:
         return (
             f"{header}"
             f"آپ درج ذیل معلومات حاصل کر سکتے ہیں:\n"
-            f"1️⃣ فیول ریٹس جاننے کے لیے لکھیں: *ریٹ* یا *پیٹرول/ڈیزل ریٹ*\n"
-            f"2️⃣ اپنا کھاتہ اور بقایا دیکھنے کے لیے لکھیں: *کھاتہ* یا *LEDGER*\n"
-            f"3️⃣ پمپ کا پتہ، ٹائمنگ اور بینک تفصیلات کے لیے لکھیں: *پمپ معلومات* یا *بینک*\n"
-            f"4️⃣ ادائیگی کی رسید جمع کرانے کے لیے رسید کی *تصویر* بھیجیں\n"
-            f"5️⃣ ریمائنڈرز بند کرنے کے لیے *STOP* لکھیں"
+            f"1️⃣ گاڑی یا کھاتہ چیک کرنے / فیولنگ کے لیے اپنا *گاڑی نمبر* یا *کھاتہ* لکھیں\n"
+            f"2️⃣ آج کے فیول ریٹس جاننے کے لیے لکھیں: *ریٹ* یا *پیٹرول/ڈیزل ریٹ*\n"
+            f"3️⃣ پمپ کا پتہ اور ٹائمنگ جاننے کے لیے لکھیں: *لوکیشن* یا *ٹائمنگ*\n"
+            f"4️⃣ بل ادائیگی کے بینک اکاؤنٹس کے لیے لکھیں: *بینک اکاؤنٹ*\n"
+            f"5️⃣ ادائیگی کی رسید جمع کرانے کے لیے رسید کی *تصویر/PDF* بھیجیں"
         )
 
     header = (
@@ -204,37 +303,118 @@ def _build_help_reply(urdu: bool, greeting: bool = False) -> str:
     return (
         f"{header}"
         f"Aap niche di gayi maloomat pooch sakte hain:\n"
-        f"1️⃣ Aaj ke fuel rates ke liye likhein: *Petrol rate* ya *Diesel rate*\n"
-        f"2️⃣ Apna khata / baqaya dekhne ke liye likhein: *Khata* ya *Balance*\n"
-        f"3️⃣ Station address, timings aur bank details ke liye likhein: *Location* ya *Bank*\n"
-        f"4️⃣ Payment slip bhejne ke liye uski *photo/PDF* yahan send karein\n"
-        f"5️⃣ Reminders band karne ke liye *STOP* likhein"
+        f"1️⃣ Gaari fueling ya khata check karne ke liye apna *Gaari Number* ya *Khata* likhein\n"
+        f"2️⃣ Aaj ke fuel rates ke liye likhein: *Petrol rate* ya *Diesel rate*\n"
+        f"3️⃣ Pump address aur timings ke liye likhein: *Location* ya *Timing*\n"
+        f"4️⃣ Bill payment ke liye likhein: *Bank account*\n"
+        f"5️⃣ Payment slip bhejne ke liye uski *photo/PDF* yahan send karein"
     )
 
 
+def _lookup_customer_and_khata(
+    account_id: Optional[str],
+    vehicles: List[str],
+    extracted_name: Optional[str],
+    text_body: str,
+    matched_phone_customer: Optional[Any],
+) -> Tuple[Optional[Any], Optional[Dict[str, Any]], bool]:
+    """
+    Search Customers and optional Khata_Ledger tab by Account ID, Vehicle Number,
+    Customer Name, or registered phone.
+    Returns (customer_obj, khata_ledger_row, explicit_identifier_missed).
+    """
+    customers = customer_service.list_customers()
+    explicit_identifier_given = bool(account_id or vehicles or extracted_name)
+
+    # 1. Exact Account ID match
+    if account_id:
+        for cust in customers:
+            if cust.id.upper() == account_id.upper():
+                return cust, None, False
+
+    # 2. Vehicle Number match in Customers
+    if vehicles:
+        target_norms = {_normalize_plate(v) for v in vehicles}
+        for cust in customers:
+            cust_norms = {_normalize_plate(cv) for cv in (cust.vehicle_numbers or [])}
+            if target_norms & cust_norms:
+                return cust, None, False
+
+        # Also check optional Khata_Ledger tab if present in live Google Sheets
+        khata_rows = sheets_service.read_optional_records("Khata_Ledger")
+        for row in khata_rows:
+            row_veh = _normalize_plate(str(row.get("vehicle_number") or row.get("vehicle_no") or row.get("vehicles") or ""))
+            if row_veh and row_veh in target_norms:
+                return None, row, False
+
+    # 3. Customer Name match (explicit extracted name or direct name token in message)
+    if extracted_name:
+        q_name = extracted_name.lower()
+        for cust in customers:
+            if q_name in cust.name.lower() or (cust.name_ur and extracted_name in cust.name_ur):
+                return cust, None, False
+    else:
+        # Check if any customer's distinctive name words appear directly in text_body
+        text_lower = text_body.lower()
+        for cust in customers:
+            tokens = [t.lower() for t in re.split(r"\s+", cust.name) if len(t) >= 4]
+            if any(re.search(rf"\b{re.escape(tok)}\b", text_lower) for tok in tokens if tok not in {"khan", "sons", "goods", "transport", "service"}):
+                return cust, None, False
+
+    # 4. If user explicitly supplied a vehicle/account/name and it wasn't found, do NOT substitute phone customer
+    if explicit_identifier_given:
+        return None, None, True
+
+    # 5. Otherwise fall back to phone-matched registered customer
+    if matched_phone_customer:
+        return matched_phone_customer, None, False
+
+    return None, None, False
+
+
 class GujjarAssistantService:
-    """Natural Urdu & Roman Urdu assistant for Gujjar Petrolium Kot Gujjran."""
+    """Smart WhatsApp conversational assistant for Gujjar Petrolium Kot Gujjran."""
 
     def handle_inbound_message(
         self,
         message_payload: Dict[str, Any],
         sender_phone: str,
         matched_customer: Optional[Any],
+        media_downloader: Optional[Callable[[str], Tuple[Optional[bytes], Optional[str]]]] = None,
     ) -> Dict[str, Any]:
         """
-        Process an inbound WhatsApp message and return the reply text and action metadata.
-        Does not send outbound messages directly; the caller dispatches the reply.
+        Process an inbound WhatsApp message via the 4-branch decision tree and return reply + metadata.
         """
         msg_type = str(message_payload.get("type", "")).strip().lower()
 
-        # Media intake (Payment Receipt Slip)
+        # =====================================================================
+        # Branch (d): Payment Slip Image / PDF Processing
+        # =====================================================================
         if msg_type in ("image", "document"):
             media_info = message_payload.get(msg_type, {}) or {}
-            media_id = media_info.get("id", "")
+            media_id = str(media_info.get("id", "")).strip()
+            mime_type = str(media_info.get("mime_type") or ("application/pdf" if msg_type == "document" else "image/jpeg"))
             caption = (media_info.get("caption") or "").strip()
             urdu = is_urdu_script(caption)
 
+            media_bytes: Optional[bytes] = None
+            if media_id and media_downloader:
+                media_bytes, downloaded_mime = media_downloader(media_id)
+                if downloaded_mime:
+                    mime_type = downloaded_mime
+
+            extracted = gemini_vision_service.extract_payment_slip(
+                media_bytes=media_bytes,
+                mime_type=mime_type,
+                caption=caption,
+            )
+            amount_pkr = extracted["amount_pkr"]
+            bank_name = extracted["bank_name"]
+            tid = extracted["transaction_id"]
+            extraction_source = extracted["extraction_source"]
+
             cust_id = matched_customer.id if matched_customer else f"UNREG-{sender_phone}"
+
             existing_rcpts = sheets_service.read_records("ReceiptQueue")
             existing_nums = [
                 int(r["id"].split("-")[1])
@@ -248,25 +428,60 @@ class GujjarAssistantService:
             rcpt_entry = {
                 "id": rcpt_id,
                 "customer_id": cust_id,
-                "claimed_amount": "0.00",
+                "claimed_amount": amount_pkr,
                 "payment_date": now_iso,
-                "channel": "WHATSAPP",
-                "transaction_reference": f"WA-MEDIA-{media_id}",
+                "channel": bank_name or "WHATSAPP",
+                "transaction_reference": tid or f"WA-MEDIA-{media_id}",
                 "receipt_image_url": f"https://graph.facebook.com/{settings.WHATSAPP_API_VERSION}/{media_id}",
                 "notes": caption or "رسید بذریعہ واٹس ایپ",
                 "status": ReceiptStatus.PENDING_VERIFICATION.value,
             }
             sheets_service.append_record("ReceiptQueue", rcpt_entry)
 
+            # Log into Payment_Slips tab as Pending Verification
+            slip_entry = {
+                "id": rcpt_id,
+                "customer_id": cust_id,
+                "sender_phone": sender_phone,
+                "amount_pkr": amount_pkr,
+                "bank_name": bank_name or "Unknown",
+                "tid": tid or f"WA-MEDIA-{media_id}",
+                "media_id": media_id,
+                "status": "Pending Verification",
+                "extraction_source": extraction_source,
+                "notes": caption or "WhatsApp Payment Slip",
+                "submitted_at": now_iso,
+            }
+            sheets_service.append_or_create_record(
+                "Payment_Slips",
+                [
+                    "slip_id", "customer_id", "sender_phone", "amount_pkr", "bank_name",
+                    "tid", "media_id", "status", "extraction_source", "notes", "submitted_at",
+                ],
+                slip_entry,
+            )
+
+            amt_display = f"PKR {Decimal(amount_pkr):,.2f}" if Decimal(amount_pkr) > Decimal("0") else ("تصدیق طلب" if urdu else "Tasdeeq talab")
+            bank_display = bank_name or ("واٹس ایپ رسید" if urdu else "Bank tasdeeq baqi")
+            tid_display = tid or media_id or rcpt_id
+
             if urdu:
                 reply_text = (
-                    f"محترم کسٹمر، آپ کی ادائیگی کی رسید ({rcpt_id}) موصول ہو گئی ہے۔ "
-                    "ہماری انتظامیہ تصدیق کے بعد رقم آپ کے کھاتے میں جمع کر لے گی۔ شکریہ!\n"
+                    f"🧾 *ادائیگی کی رسید موصول ہو گئی ({rcpt_id})*\n"
+                    f"• رقم: {amt_display}\n"
+                    f"• بینک: {bank_display}\n"
+                    f"• ٹرانزیکشن آئی ڈی (TID): {tid_display}\n"
+                    f"• اسٹیٹس: Pending Verification\n\n"
+                    f"ہماری انتظامیہ تصدیق کے بعد رقم آپ کے کھاتے میں جمع کر لے گی۔ شکریہ!\n"
                     f"— {settings.BUSINESS_NAME_UR}"
                 )
             else:
                 reply_text = (
-                    f"Mohtaram customer, aap ki payment slip ({rcpt_id}) mosool ho gayi hai. "
+                    f"🧾 *Payment Slip Mosool Ho Gayi ({rcpt_id})*\n"
+                    f"• Amount: {amt_display}\n"
+                    f"• Bank: {bank_display}\n"
+                    f"• Transaction ID (TID): {tid_display}\n"
+                    f"• Status: Pending Verification\n\n"
                     f"Manager {settings.MANAGER_NAME} tasdeeq ke baad raqam aap ke khate mein jama kar dein ge. Shukriya!\n"
                     f"— {settings.BUSINESS_NAME}"
                 )
@@ -276,10 +491,11 @@ class GujjarAssistantService:
                 "receipt_id": rcpt_id,
                 "customer_id": cust_id,
                 "media_id": media_id,
+                "extracted": extracted,
                 "reply_text": reply_text,
             }
 
-        # Ignore non-text / system / reaction / unsupported events safely
+        # Ignore non-text events safely
         if msg_type != "text":
             logger.info("Ignoring unsupported inbound WhatsApp message type '%s' from %s", msg_type, sender_phone)
             return {"action": "IGNORED_UNSUPPORTED_TYPE", "message_type": msg_type, "reply_text": None}
@@ -291,7 +507,7 @@ class GujjarAssistantService:
         urdu = is_urdu_script(text_body)
         settings_map = _get_settings_map()
 
-        # 1. Opt-out (STOP)
+        # Opt-out (STOP)
         if _STOP_LATIN_RE.search(text_body) or _contains_any(text_body, ("بند", "روکو", "میسج بند")):
             if matched_customer:
                 cust_id = matched_customer.id
@@ -321,7 +537,7 @@ class GujjarAssistantService:
             )
             return {"action": "OPT_OUT", "phone": sender_phone, "reply_text": reply}
 
-        # 2. Opt-in (START)
+        # Opt-in (START)
         if _START_LATIN_RE.search(text_body) or _contains_any(text_body, ("شروع", "چالو")):
             if matched_customer:
                 cust_id = matched_customer.id
@@ -349,106 +565,213 @@ class GujjarAssistantService:
             )
             return {"action": "OPT_IN", "phone": sender_phone, "reply_text": reply}
 
+        # =====================================================================
+        # Branch (c): Strict Bank Account / Payment Details (Explicit Only)
+        # =====================================================================
+        has_bank_request = bool(_BANK_LATIN_RE.search(text_body)) or _contains_any(
+            text_body, ("بینک اکاؤنٹ", "اکاؤنٹ نمبر", "ادائیگی کی تفصیل", "بل جمع", "پیسے بھیجنے")
+        )
+        if has_bank_request:
+            info = get_station_metadata(settings_map)
+            return {
+                "action": "BANK_DETAILS_SENT",
+                "phone": sender_phone,
+                "reply_text": _build_bank_details_reply(info, urdu),
+            }
+
+        # Extract entities for smart routing
+        vehicles = extract_vehicle_numbers(text_body)
+        account_id = extract_account_id(text_body)
+        extracted_name = extract_customer_name(text_body)
+
         has_khata = bool(_KHATA_LATIN_RE.search(text_body)) or _contains_any(
             text_body, ("کھاتہ", "کھاتا", "ادھار", "بیلنس", "حساب", "بقایا", "باقی", "واجب الادا", "لمٹ", "کریڈٹ", "اسٹیٹمنٹ")
         )
-        has_rate = bool(_RATE_LATIN_RE.search(text_body)) or _contains_any(
-            text_body, ("ریٹ", "قیمت", "بھاؤ", "پیٹرول", "پٹرول", "ڈیزل", "موبل", "تیل", "فیول", "لیٹر")
+        has_fueling = bool(_FUELING_LATIN_RE.search(text_body)) or _contains_any(
+            text_body, ("فیولنگ", "ڈلوانا", "ڈلوانی", "بھروانا", "بھروانی", "ٹریکٹر", "گاڑی", "چاہیے")
         )
         has_explicit_rate = bool(_EXPLICIT_RATE_LATIN_RE.search(text_body)) or _contains_any(
             text_body, ("ریٹ", "قیمت", "بھاؤ", "کتنے کا")
         )
+        has_rate = bool(_RATE_LATIN_RE.search(text_body)) or _contains_any(
+            text_body, ("ریٹ", "قیمت", "بھاؤ", "پیٹرول", "پٹرول", "ڈیزل", "موبل", "تیل", "فیول", "لیٹر")
+        )
         has_station = bool(_STATION_LATIN_RE.search(text_body)) or _contains_any(
-            text_body, ("پمپ", "اسٹیشن", "مقام", "پتہ", "ایڈریس", "لوکیشن", "کہاں", "کدھر", "ٹائمنگ", "وقت", "کھلا", "رابطہ", "فون", "نمبر", "منیجر", "بینک", "اکاؤنٹ", "معلومات")
+            text_body, ("لوکیشن", "مقام", "پتہ", "ایڈریس", "کہاں", "کدھر", "ٹائمنگ", "وقت", "کھلا", "رابطہ")
         )
         has_help = bool(_HELP_LATIN_RE.search(text_body)) or _contains_any(text_body, ("مدد", "رہنمائی", "مینو"))
         has_greeting = bool(_GREETING_LATIN_RE.search(text_body)) or _contains_any(
             text_body, ("السلام علیکم", "اسلام علیکم", "سلام", "ہیلو")
         )
 
-        # 3. Customer Credit / Khata Inquiry
-        if has_khata:
-            if not matched_customer:
-                reply = (
-                    "معذرت! آپ کا یہ فون نمبر گجر پیٹرولیم کوٹ گجراں کے کسٹمر سسٹم میں رجسٹرڈ نہیں ہے۔ "
-                    f"کھاتہ کھولنے یا تفصیلات کے لیے منیجر {settings.MANAGER_NAME} سے رابطہ کریں۔"
-                    if urdu
-                    else
-                    f"Maazrat! Aap ka yeh phone number {settings.BUSINESS_NAME} ke khata system mein registered nahi hai. "
-                    f"Khata khulwane ya maloomat ke liye Manager {settings.MANAGER_NAME} se rabta karein."
+        # =====================================================================
+        # Branch (b): Pure Fuel Rates Inquiry (No vehicle/khata/fueling order)
+        # =====================================================================
+        if has_explicit_rate and not (vehicles or account_id or has_khata or has_fueling):
+            rates = get_fuel_rates(settings_map)
+            return {
+                "action": "FUEL_RATES_SENT",
+                "phone": sender_phone,
+                "rates": rates,
+                "reply_text": _build_fuel_rates_reply(rates, urdu),
+            }
+
+        # =====================================================================
+        # Branch (a): Vehicle / Khata / Fueling Query
+        # =====================================================================
+        found_cust, found_khata_row, explicit_missed = _lookup_customer_and_khata(
+            account_id=account_id,
+            vehicles=vehicles,
+            extracted_name=extracted_name,
+            text_body=text_body,
+            matched_phone_customer=matched_customer,
+        )
+
+        is_vehicle_or_khata_query = bool(
+            vehicles
+            or account_id
+            or has_khata
+            or has_fueling
+            or (found_cust is not None and not has_station and not has_rate)
+            or (found_khata_row is not None)
+        )
+
+        if is_vehicle_or_khata_query:
+            if found_cust is not None:
+                cust_id = found_cust.id
+                ledger = ledger_service.get_customer_ledger(cust_id)
+                bal_pkr = f"PKR {ledger.outstanding_balance:,.2f}"
+                limit_pkr = f"PKR {ledger.credit_limit:,.2f}"
+                vehicles_str = ", ".join(found_cust.vehicle_numbers or []) or "N/A"
+
+                # Last fueling entry
+                sales = ledger_service.list_transactions(
+                    customer_id=cust_id,
+                    transaction_type=TransactionType.CREDIT_SALE,
                 )
+                last_sale = sales[-1] if sales else None
+                if last_sale:
+                    date_str = last_sale.transaction_date.strftime("%d-%b-%Y")
+                    fuel_str = last_sale.fuel_type or "Fuel"
+                    liters_str = f"{last_sale.liters} L" if last_sale.liters else ""
+                    last_fuel_str = f"{date_str} — {fuel_str} {liters_str} (PKR {last_sale.amount:,.2f})".strip()
+                else:
+                    last_fuel_str = "کوئی پچھلی فیولنگ موجود نہیں" if urdu else "Koi pichli fueling entry maujood nahi"
+
+                if urdu:
+                    cust_name = found_cust.name_ur or found_cust.name
+                    status_note = ""
+                    if found_cust.status == CustomerStatus.BLOCKED:
+                        status_note = "\n⚠️ نوٹ: کریڈٹ حد مکمل یا تاخیر کی وجہ سے ادھار عارضی طور پر بند ہے۔"
+                    reply = (
+                        f"📒 *محترم {cust_name} صاحب — کھاتہ تفصیل*\n"
+                        f"• اکاؤنٹ / گاڑی آئی ڈی: {cust_id} ({vehicles_str})\n"
+                        f"• موجودہ بقایا: {bal_pkr}\n"
+                        f"• کریڈٹ حد (Limit): {limit_pkr}\n"
+                        f"• آخری فیولنگ: {last_fuel_str}"
+                        f"{status_note}\n\n"
+                        f"آج کتنے لیٹر ڈیزل یا پیٹرول چاہیے؟"
+                    )
+                else:
+                    status_note = ""
+                    if found_cust.status == CustomerStatus.BLOCKED:
+                        status_note = "\n⚠️ Note: Aap ka credit account filhal blocked hai."
+                    reply = (
+                        f"📒 *Mohtaram {found_cust.name} — Khata Summary*\n"
+                        f"• Account / Vehicle ID: {cust_id} ({vehicles_str})\n"
+                        f"• Mojooda Baqaya: {bal_pkr}\n"
+                        f"• Credit Limit: {limit_pkr}\n"
+                        f"• Last Fueling: {last_fuel_str}"
+                        f"{status_note}\n\n"
+                        f"Aaj kitne liter Diesel ya Petrol chahiye?"
+                    )
+
+                if has_explicit_rate:
+                    rates = get_fuel_rates(settings_map)
+                    reply = f"{reply}\n\n{_build_fuel_rates_reply(rates, urdu)}"
+
+                return {"action": "LEDGER_SENT", "customer_id": cust_id, "reply_text": reply}
+
+            if found_khata_row is not None:
+                row_acc = found_khata_row.get("account_id") or found_khata_row.get("customer_id") or "N/A"
+                row_veh = found_khata_row.get("vehicle_number") or found_khata_row.get("vehicle_no") or ", ".join(vehicles)
+                row_name = found_khata_row.get("customer_name") or found_khata_row.get("name") or (extracted_name or "Customer")
+                row_bal = found_khata_row.get("outstanding_balance") or found_khata_row.get("balance") or "0.00"
+                row_lim = found_khata_row.get("credit_limit") or "N/A"
+                row_last = found_khata_row.get("last_fueling") or "N/A"
+                reply = (
+                    f"📒 *Mohtaram {row_name} — Khata Summary*\n"
+                    f"• Account / Vehicle ID: {row_acc} ({row_veh})\n"
+                    f"• Mojooda Baqaya: PKR {row_bal}\n"
+                    f"• Credit Limit: PKR {row_lim}\n"
+                    f"• Last Fueling: {row_last}\n\n"
+                    f"Aaj kitne liter Diesel ya Petrol chahiye?"
+                )
+                return {"action": "LEDGER_SENT", "customer_id": row_acc, "reply_text": reply}
+
+            # Not Found in Khata record
+            if vehicles or has_fueling or explicit_missed:
+                veh_label = vehicles[0] if vehicles else (account_id or "")
+                salutation_roman = f"Salam {extracted_name} sahab!" if extracted_name else "Salam!"
+                salutation_ur = f"سلام {extracted_name} صاحب!" if extracted_name else "السلام علیکم!"
+
+                if urdu:
+                    target_ur = f"گاڑی نمبر {veh_label}" if veh_label else "آپ کا کھاتہ"
+                    reply = (
+                        f"{salutation_ur} {target_ur} ہمارے کھاتہ ریکارڈ میں موجود نہیں ہے۔ "
+                        f"کیا آپ کیش/آن لائن ادائیگی پر فیولنگ کروانا چاہتے ہیں یا نیا کھاتہ اکاؤنٹ کھلوانا ہے؟ "
+                        f"کتنے لیٹر ڈیزل/پیٹرول چاہیے؟"
+                    )
+                else:
+                    target_roman = f"Gaari number {veh_label}" if veh_label else "Aap ka account"
+                    reply = (
+                        f"{salutation_roman} {target_roman} hamare Khata record mein maujood nahi hai. "
+                        f"Kya aap cash/online payment par fueling karwana chahte hain ya naya khata account khulwana hai? "
+                        f"Kitne liter Diesel/Petrol chahiye?"
+                    )
                 return {
-                    "action": "UNAUTHORIZED_LEDGER_REQUEST",
+                    "action": "VEHICLE_OR_KHATA_NOT_FOUND",
+                    "vehicle": veh_label or None,
+                    "customer_name": extracted_name,
                     "phone": sender_phone,
                     "reply_text": reply,
                 }
 
-            cust_id = matched_customer.id
-            ledger = ledger_service.get_customer_ledger(cust_id)
-            bal_pkr = f"PKR {ledger.outstanding_balance:,.2f}"
-            limit_pkr = f"PKR {ledger.credit_limit:,.2f}"
-            avail_pkr = f"PKR {ledger.available_credit:,.2f}"
+            # Unregistered phone asking generically for LEDGER / balance without vehicle
+            reply = (
+                "معذرت! آپ کا یہ فون نمبر گجر پیٹرولیم کوٹ گجراں کے کسٹمر سسٹم میں رجسٹرڈ نہیں ہے۔ "
+                f"برائے مہربانی اپنا گاڑی نمبر لکھیں یا کھاتہ کھولنے کے لیے منیجر {settings.MANAGER_NAME} سے رابطہ کریں۔"
+                if urdu
+                else
+                f"Maazrat! Aap ka yeh phone number {settings.BUSINESS_NAME} ke khata system mein registered nahi hai. "
+                f"Barae meherbani apna gaari number likhein ya khata khulwane ke liye Manager {settings.MANAGER_NAME} se rabta karein."
+            )
+            return {
+                "action": "UNAUTHORIZED_LEDGER_REQUEST",
+                "phone": sender_phone,
+                "reply_text": reply,
+            }
 
-            if urdu:
-                cust_name = matched_customer.name_ur or matched_customer.name
-                status_note = ""
-                if matched_customer.status == CustomerStatus.BLOCKED:
-                    status_note = "\n⚠️ نوٹ: حد سے تجاوز یا تاخیر کی وجہ سے ادھار عارضی طور پر بند ہے۔ برائے مہربانی جلد ادائیگی فرمائیں۔"
-                pending_note = (
-                    f"\n• زیرِ تصدیق ادائیگیاں: {ledger.pending_payments_count} (PKR {ledger.pending_payments_amount:,.2f})"
-                    if ledger.pending_payments_count > 0
-                    else ""
-                )
-                reply = (
-                    f"📒 *محترم {cust_name} صاحب — کھاتہ خلاصہ*\n"
-                    f"• موجودہ بقایا: {bal_pkr}\n"
-                    f"• کریڈٹ حد (Limit): {limit_pkr}\n"
-                    f"• دستیاب کریڈٹ: {avail_pkr}\n"
-                    f"• تاخیر: {ledger.days_overdue} دن"
-                    f"{pending_note}"
-                    f"{status_note}\n"
-                    f"تفصیلی اسٹیٹمنٹ کے لیے پمپ تشریف لائیں یا رسید بھیجیں۔ شکریہ!"
-                )
-            else:
-                cust_name = matched_customer.name
-                status_note = ""
-                if matched_customer.status == CustomerStatus.BLOCKED:
-                    status_note = "\n⚠️ Note: Aap ka credit account filhal blocked hai. Barae meherbani baqaya jald clear karein."
-                pending_note = (
-                    f"\n• Pending Payments (Tasdeeq baqi): {ledger.pending_payments_count} (PKR {ledger.pending_payments_amount:,.2f})"
-                    if ledger.pending_payments_count > 0
-                    else ""
-                )
-                reply = (
-                    f"📒 *Mohtaram {cust_name} — Khata Summary*\n"
-                    f"• Mojooda Baqaya: {bal_pkr}\n"
-                    f"• Credit Limit: {limit_pkr}\n"
-                    f"• Dastiyab Credit: {avail_pkr}\n"
-                    f"• Overdue Din: {ledger.days_overdue} din"
-                    f"{pending_note}"
-                    f"{status_note}\n"
-                    f"Tafseeli statement ke liye pump tashreef layein ya payment slip bhejein. Shukriya!"
-                )
-
-            if has_explicit_rate:
-                rates = get_fuel_rates(settings_map)
-                reply = f"{reply}\n\n{_build_fuel_rates_reply(rates, urdu)}"
-
-            return {"action": "LEDGER_SENT", "customer_id": cust_id, "reply_text": reply}
-
-        # 4. Fuel Rates Inquiry
+        # Fallback Fuel Rates if user just wrote "petrol" / "diesel"
         if has_rate:
             rates = get_fuel_rates(settings_map)
-            reply = _build_fuel_rates_reply(rates, urdu)
-            return {"action": "FUEL_RATES_SENT", "phone": sender_phone, "rates": rates, "reply_text": reply}
+            return {
+                "action": "FUEL_RATES_SENT",
+                "phone": sender_phone,
+                "rates": rates,
+                "reply_text": _build_fuel_rates_reply(rates, urdu),
+            }
 
-        # 5. Station Info / Location / Timings / Bank Accounts
+        # Station location / timings (no bank details)
         if has_station:
             info = get_station_metadata(settings_map)
-            reply = _build_station_info_reply(info, urdu)
-            return {"action": "STATION_INFO_SENT", "phone": sender_phone, "reply_text": reply}
+            return {
+                "action": "STATION_INFO_SENT",
+                "phone": sender_phone,
+                "reply_text": _build_station_info_reply(info, urdu),
+            }
 
-        # 6. Greeting / Help Fallback
+        # Greeting / Help Fallback
         if has_greeting and not has_help:
             return {"action": "GREETING_SENT", "phone": sender_phone, "reply_text": _build_help_reply(urdu, greeting=True)}
 

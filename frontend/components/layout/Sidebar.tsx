@@ -70,6 +70,12 @@ export function Sidebar() {
 
   const utilityNavItems = [
     {
+      label: t('navLiveChats'),
+      href: '/whatsapp-chats',
+      icon: MessageSquare,
+      badge: 'Live',
+    },
+    {
       label: t('navReminders'),
       href: '/reminders',
       icon: MessageSquare,

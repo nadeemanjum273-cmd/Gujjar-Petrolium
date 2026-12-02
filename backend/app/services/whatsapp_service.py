@@ -143,6 +143,43 @@ class WhatsAppService:
         self._processed_events.add(event_id)
         return False
 
+    def download_media(self, media_id: str) -> Tuple[Optional[bytes], Optional[str]]:
+        """
+        Download inbound WhatsApp media (image/PDF) from Meta Graph API.
+        Returns (media_bytes, mime_type). Returns (None, None) in DRY_RUN mode or on failure.
+        """
+        if not media_id or self.is_dry_run:
+            return None, None
+
+        token = (settings.WHATSAPP_ACCESS_TOKEN or "").strip()
+        if not token or token.startswith("placeholder_"):
+            return None, None
+
+        headers = {"Authorization": f"Bearer {token}"}
+        meta_url = f"https://graph.facebook.com/{settings.WHATSAPP_API_VERSION}/{media_id}"
+
+        try:
+            info_resp = self._session.get(meta_url, headers=headers, timeout=10.0)
+            if info_resp.status_code >= 400:
+                logger.warning("Meta media metadata lookup failed (%d) for %s", info_resp.status_code, media_id)
+                return None, None
+
+            info_data = info_resp.json()
+            download_url = info_data.get("url")
+            mime_type = info_data.get("mime_type")
+            if not download_url:
+                return None, None
+
+            file_resp = self._session.get(download_url, headers=headers, timeout=15.0)
+            if file_resp.status_code >= 400:
+                logger.warning("Meta media download failed (%d) for %s", file_resp.status_code, media_id)
+                return None, None
+
+            return file_resp.content, mime_type
+        except requests.exceptions.RequestException as exc:
+            logger.warning("Network error downloading Meta media %s: %s", media_id, exc)
+            return None, None
+
     # =========================================================================
     # Outbound Message Sending
     # =========================================================================
@@ -226,16 +263,19 @@ class WhatsAppService:
         }
         return self._dispatch_graph_message(payload, formatted_phone, f"template '{template_name}'")
 
-    def send_session_reply(
+    def send_whatsapp_message(
         self,
         to_phone: str,
         message_text: str,
+        *,
         inbound_message_id: Optional[str] = None,
+        is_admin_manual: bool = False,
     ) -> Dict[str, Any]:
         """
-        Sends a free-form customer service reply strictly in direct response to an incoming user message.
+        Sends a free-form WhatsApp text message via Meta Cloud API.
+        Requires either an `inbound_message_id` (AI auto-reply) or `is_admin_manual=True` (Manager Takeover).
         """
-        if self.is_reply_only and not inbound_message_id:
+        if self.is_reply_only and not inbound_message_id and not is_admin_manual:
             raise ReplyOnlyPolicyError(
                 "Reply-only safety rule is active: replies may only be sent in direct response to an incoming user message."
             )
@@ -254,7 +294,24 @@ class WhatsAppService:
                 "body": message_text,
             },
         }
-        return self._dispatch_graph_message(payload, formatted_phone, "session reply")
+        label = "manual admin reply" if is_admin_manual else "session reply"
+        return self._dispatch_graph_message(payload, formatted_phone, label)
+
+    def send_session_reply(
+        self,
+        to_phone: str,
+        message_text: str,
+        inbound_message_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        Sends a free-form customer service reply strictly in direct response to an incoming user message.
+        """
+        return self.send_whatsapp_message(
+            to_phone=to_phone,
+            message_text=message_text,
+            inbound_message_id=inbound_message_id,
+            is_admin_manual=False,
+        )
 
     # =========================================================================
     # Reminder Workflow Engine
@@ -496,9 +553,11 @@ class WhatsAppService:
         self,
         message_payload: Dict[str, Any],
         business_phone_number: Optional[str] = None,
+        profile_name: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
-        Processes an inbound WhatsApp message via Gujjar-Petroleum assistant logic
+        Processes an inbound WhatsApp message via Gujjar-Petroleum assistant logic,
+        logs both incoming customer message and AI Bot reply to `Chat_Logs`,
         and sends a reply strictly in direct response to the incoming user message.
         """
         if not isinstance(message_payload, dict):
@@ -529,10 +588,47 @@ class WhatsAppService:
                     matched_customer = cust
                     break
 
+        msg_type = str(message_payload.get("type", "")).strip().lower()
+        if msg_type == "text":
+            inbound_text = ((message_payload.get("text") or {}).get("body") or "").strip()
+            inbound_media_info = f"wamid:{msg_id}"
+        elif msg_type in ("image", "document"):
+            media_obj = message_payload.get(msg_type) or {}
+            caption = (media_obj.get("caption") or "").strip()
+            inbound_text = f"[{msg_type.upper()}] {caption}".strip()
+            inbound_media_info = f"media:{media_obj.get('id', '')}"
+        else:
+            inbound_text = f"[{msg_type or 'UNKNOWN'}]"
+            inbound_media_info = f"wamid:{msg_id}"
+
+        from app.services.assistant_service import extract_customer_name
+
+        extracted_name = extract_customer_name(inbound_text) if msg_type == "text" else None
+        customer_display_name = (
+            (matched_customer.name if matched_customer else None)
+            or (profile_name.strip() if profile_name else None)
+            or extracted_name
+            or normalized_sender
+        )
+
+        # Log incoming customer message to Chat_Logs BEFORE processing
+        try:
+            sheets_service.log_whatsapp_message(
+                phone=normalized_sender,
+                customer_name=customer_display_name,
+                direction="INBOUND",
+                sender_type="Customer",
+                message_text=inbound_text,
+                media_info=inbound_media_info,
+            )
+        except Exception as exc:
+            logger.warning("Failed to log inbound WhatsApp message to Chat_Logs: %s", exc)
+
         result = assistant_service.handle_inbound_message(
             message_payload=message_payload,
             sender_phone=sender_phone,
             matched_customer=matched_customer,
+            media_downloader=self.download_media,
         )
 
         reply_text = result.get("reply_text")
@@ -542,8 +638,22 @@ class WhatsAppService:
                 message_text=reply_text,
                 inbound_message_id=msg_id,
             )
+            out_wamid = delivery.get("messages", [{}])[0].get("id")
             result["reply_sent"] = True
-            result["wamid"] = delivery.get("messages", [{}])[0].get("id")
+            result["wamid"] = out_wamid
+
+            # Log AI Bot outgoing reply right after sending
+            try:
+                sheets_service.log_whatsapp_message(
+                    phone=normalized_sender,
+                    customer_name=customer_display_name,
+                    direction="OUTBOUND",
+                    sender_type="AI_Bot",
+                    message_text=reply_text,
+                    media_info=f"wamid:{out_wamid}" if out_wamid else "",
+                )
+            except Exception as exc:
+                logger.warning("Failed to log AI Bot reply to Chat_Logs: %s", exc)
         else:
             result["reply_sent"] = False
 

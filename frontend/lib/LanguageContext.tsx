@@ -32,6 +32,7 @@ export const DICTIONARY: Translations = {
   navNewTransaction: { ur: 'نیا لین دین', en: 'New Transaction' },
   navReports: { ur: 'رپورٹس / کھاتہ', en: 'Reports' },
   navReminders: { ur: 'واٹس ایپ ریمائنڈرز', en: 'WhatsApp Reminders' },
+  navLiveChats: { ur: '💬 لائیو واٹس ایپ چیٹس', en: '💬 Live WhatsApp Chats' },
   navReceipts: { ur: 'ادائیگی رسیدیں', en: 'Payment Receipts' },
   navSettings: { ur: 'سیٹنگز', en: 'Settings' },
   navAudit: { ur: 'آڈٹ لاگ', en: 'Audit Log' },

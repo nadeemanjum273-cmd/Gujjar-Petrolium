@@ -101,9 +101,23 @@ async def _handle_receive_webhook(
             metadata = value.get("metadata") or {}
             business_phone = metadata.get("display_phone_number") if isinstance(metadata, dict) else None
 
+            # Extract profile names from Meta contacts payload
+            contact_names = {}
+            for contact in (value.get("contacts") or []):
+                if isinstance(contact, dict):
+                    wa_id = str(contact.get("wa_id", "")).strip()
+                    profile_name = ((contact.get("profile") or {}).get("name") or "").strip()
+                    if wa_id and profile_name:
+                        contact_names[wa_id] = profile_name
+
             for msg in messages:
                 try:
-                    whatsapp_service.process_inbound_message(msg, business_phone_number=business_phone)
+                    sender = str(msg.get("from", "")).strip() if isinstance(msg, dict) else ""
+                    whatsapp_service.process_inbound_message(
+                        msg,
+                        business_phone_number=business_phone,
+                        profile_name=contact_names.get(sender),
+                    )
                     processed_count += 1
                 except Exception as exc:
                     logger.error("Error processing inbound WhatsApp message: %s", exc, exc_info=True)
