@@ -19,7 +19,29 @@ import {
   WhatsAppManualReplyResponse,
 } from '@/types';
 
-const API_BASE_URL = process.env.NEXT_PUBLIC_BACKEND_URL || 'http://localhost:8000';
+export function getApiBaseUrl(): string {
+  const configured = (
+    process.env.NEXT_PUBLIC_API_URL ||
+    process.env.NEXT_PUBLIC_BACKEND_URL ||
+    ''
+  ).trim().replace(/\/+$/, '');
+
+  if (configured) {
+    return configured;
+  }
+
+  if (typeof window !== 'undefined') {
+    const host = window.location.hostname;
+    if (host === 'localhost' || host === '127.0.0.1') {
+      return 'http://localhost:8000';
+    }
+    // In production (e.g. Vercel), use same-origin deployment instead of localhost/127.0.0.1
+    return window.location.origin;
+  }
+
+  return process.env.NODE_ENV === 'development' ? 'http://localhost:8000' : '';
+}
+
 const API_PREFIX = process.env.NEXT_PUBLIC_API_V1_PREFIX || '/api/v1';
 const DEV_SECRET = 'dev-session-secret-placeholder-min-32-chars';
 
@@ -73,7 +95,8 @@ export function getStoredUser(): UserProfile | null {
 }
 
 async function fetchAPI<T>(endpoint: string, options?: RequestInit): Promise<T> {
-  const url = `${API_BASE_URL}${API_PREFIX}${endpoint}`;
+  const baseUrl = getApiBaseUrl();
+  const url = `${baseUrl}${API_PREFIX}${endpoint}`;
   const token = getStoredToken();
 
   const headers: Record<string, string> = {
@@ -83,12 +106,19 @@ async function fetchAPI<T>(endpoint: string, options?: RequestInit): Promise<T> 
     ...(options?.headers as Record<string, string>),
   };
 
-  const response = await fetch(url, {
-    ...options,
-    headers,
-    cache: 'no-store',
-    credentials: 'include', // Sends HTTP-only session cookies
-  });
+  let response: Response;
+  try {
+    response = await fetch(url, {
+      ...options,
+      headers,
+      cache: 'no-store',
+      credentials: 'include', // Sends HTTP-only session cookies
+    });
+  } catch (err: any) {
+    throw new Error(
+      `Backend unreachable at ${baseUrl || 'same-origin'} (${err?.message || 'Network error'}). Check NEXT_PUBLIC_API_URL / NEXT_PUBLIC_BACKEND_URL.`
+    );
+  }
 
   if (!response.ok) {
     const errorData = await response.json().catch(() => ({}));
@@ -121,7 +151,7 @@ export const api = {
   getMe: () => fetchAPI<UserProfile>('/auth/me'),
 
   // Health
-  getHealth: () => fetch(`${API_BASE_URL}/health`).then((r) => r.json()),
+  getHealth: () => fetch(`${getApiBaseUrl()}/health`).then((r) => r.json()),
 
   // Customers
   getCustomers: (search?: string, status?: string) => {

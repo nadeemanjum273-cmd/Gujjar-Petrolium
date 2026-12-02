@@ -616,9 +616,13 @@ def test_payment_slip_gemini_vision_and_sheet_logging(monkeypatch):
 
     mock_media = (b"fake-image-bytes", "image/jpeg")
     extracted_vision = {
-        "amount_pkr": "25000.00",
+        "is_valid_payment_receipt": True,
+        "rejection_reason": "",
+        "amount_pkr": 25000,
+        "amount_pkr_str": "25000.00",
         "bank_name": "Meezan Bank",
         "transaction_id": "TID-99887766",
+        "date": "2026-12-02",
         "extraction_source": "gemini_vision",
     }
     mock_post_resp = MagicMock()
@@ -641,7 +645,7 @@ def test_payment_slip_gemini_vision_and_sheet_logging(monkeypatch):
         res = whatsapp_service.process_inbound_message(media_msg)
 
     assert res["action"] == "RECEIPT_QUEUED"
-    assert res["extracted"]["amount_pkr"] == "25000.00"
+    assert res["extracted"]["amount_pkr"] == 25000
     assert res["extracted"]["bank_name"] == "Meezan Bank"
     assert res["extracted"]["transaction_id"] == "TID-99887766"
 
@@ -729,6 +733,120 @@ def test_chat_logs_and_admin_takeover_endpoints(client, monkeypatch):
     sender_types = [m["sender_type"] for m in conv["messages"]]
     assert sender_types == ["Customer", "AI_Bot", "Admin_Manual"]
     assert conv["unread_count"] == 0
+
+
+# 19. Strict Payment Receipt Validation: Reject Random/Job-Ad Images
+def test_random_non_receipt_image_rejected_without_logging(client, monkeypatch):
+    monkeypatch.setattr(settings, "MESSAGING_MODE", MessagingMode.LIVE)
+    monkeypatch.setattr(settings, "WHATSAPP_REPLY_ONLY", True)
+    monkeypatch.setattr(settings, "GEMINI_API_KEY", "test-gemini-key")
+
+    slips_before = len(sheets_service.read_records("Payment_Slips"))
+    rcpts_before = len(sheets_service.read_records("ReceiptQueue"))
+
+    gemini_mock_resp = MagicMock()
+    gemini_mock_resp.status_code = 200
+    gemini_mock_resp.json.return_value = {
+        "candidates": [
+            {
+                "content": {
+                    "parts": [
+                        {
+                            "text": json.dumps(
+                                {
+                                    "is_valid_payment_receipt": False,
+                                    "rejection_reason": "Job advertisement poster (ویڈیو ایڈیٹر کی ضرورت ہے), not a bank receipt.",
+                                    "amount_pkr": 0,
+                                    "bank_name": "",
+                                    "transaction_id": "",
+                                    "date": "",
+                                }
+                            )
+                        }
+                    ]
+                }
+            }
+        ]
+    }
+
+    wa_mock_resp = MagicMock()
+    wa_mock_resp.status_code = 200
+    wa_mock_resp.json.return_value = {"messages": [{"id": "wamid.REJECT_OUT_01"}]}
+
+    poster_payload = {
+        "object": "whatsapp_business_account",
+        "entry": [
+            {
+                "id": "WABA_ID",
+                "changes": [
+                    {
+                        "field": "messages",
+                        "value": {
+                            "messaging_product": "whatsapp",
+                            "metadata": {"display_phone_number": "923009998888"},
+                            "contacts": [{"wa_id": "923005554433", "profile": {"name": "Ali"}}],
+                            "messages": [
+                                {
+                                    "from": "923005554433",
+                                    "id": "wamid.RANDOM_POSTER_01",
+                                    "timestamp": "1729856000",
+                                    "type": "image",
+                                    "image": {"id": "media_poster_99", "mime_type": "image/jpeg"},
+                                }
+                            ],
+                        },
+                    }
+                ],
+            }
+        ],
+    }
+    raw = json.dumps(poster_payload).encode("utf-8")
+
+    with (
+        patch.object(whatsapp_service, "download_media", return_value=(b"fake-poster-bytes", "image/jpeg")),
+        patch("app.services.gemini_service.requests.post", return_value=gemini_mock_resp),
+        patch.object(whatsapp_service._session, "post", return_value=wa_mock_resp) as mock_wa_post,
+    ):
+        resp = client.post(
+            "/webhook",
+            content=raw,
+            headers={"Content-Type": "application/json", "X-Hub-Signature-256": _sign_payload(raw)},
+        )
+        assert resp.status_code == 200
+
+    # No receipt ID or sheet row should be created
+    assert len(sheets_service.read_records("Payment_Slips")) == slips_before
+    assert len(sheets_service.read_records("ReceiptQueue")) == rcpts_before
+
+    sent_reply = mock_wa_post.call_args.kwargs["json"]["text"]["body"]
+    assert "yeh bank transfer ya payment receipt nahi lag rahi" in sent_reply
+    assert "RCPT-" not in sent_reply
+
+    # Also verify Chat_Logs still recorded the customer message and rejection reply
+    chats_resp = client.get(
+        "/api/admin/whatsapp-chats",
+        headers={"X-Dev-Manager-Secret": settings.ADMIN_SESSION_SECRET},
+    )
+    assert chats_resp.status_code == 200
+    conv = next((c for c in chats_resp.json()["data"] if c["phone"] == "923005554433"), None)
+    assert conv is not None
+    assert [m["sender_type"] for m in conv["messages"]] == ["Customer", "AI_Bot"]
+
+    # Also verify fail-closed when GEMINI_API_KEY is missing in LIVE mode
+    monkeypatch.setattr(settings, "GEMINI_API_KEY", None)
+    with patch.object(whatsapp_service, "download_media", return_value=(b"fake-poster-bytes", "image/jpeg")):
+        with patch.object(whatsapp_service._session, "post", return_value=wa_mock_resp):
+            res_unverified = whatsapp_service.process_inbound_message(
+                {
+                    "from": "923005554433",
+                    "id": "wamid.RANDOM_POSTER_02",
+                    "timestamp": "1729856005",
+                    "type": "image",
+                    "image": {"id": "media_poster_100", "mime_type": "image/jpeg"},
+                }
+            )
+            assert res_unverified["action"] == "INVALID_RECEIPT_REJECTED"
+
 
 
 

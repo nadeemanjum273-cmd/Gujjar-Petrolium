@@ -408,60 +408,117 @@ class GujjarAssistantService:
                 mime_type=mime_type,
                 caption=caption,
             )
-            amount_pkr = extracted["amount_pkr"]
-            bank_name = extracted["bank_name"]
-            tid = extracted["transaction_id"]
-            extraction_source = extracted["extraction_source"]
+
+            # Strict payment receipt check: reject random posters/ads/non-receipts immediately
+            if not extracted.get("is_valid_payment_receipt", False):
+                rejection_reason = str(extracted.get("rejection_reason") or "Not a valid payment receipt.")
+                logger.info(
+                    "Rejected non-receipt media '%s' from %s (%s)",
+                    media_id,
+                    sender_phone,
+                    rejection_reason,
+                )
+                reply_text = (
+                    "معذرت! یہ بینک ٹرانسفر یا ادائیگی کی رسید نہیں لگ رہی۔ "
+                    "برائے مہربانی میزان بینک، ایچ بی ایل، جیز کیش یا ایزی پیسہ کی اصل ادائیگی کی رسید کی صاف تصویر بھیجیں۔"
+                    if urdu
+                    else
+                    "Maaf kijiyega, yeh bank transfer ya payment receipt nahi lag rahi. "
+                    "Baraye meherbani Meezan Bank, HBL, JazzCash ya EasyPaisa ki asal payment slip ki saaf tasveer bhejein."
+                )
+                return {
+                    "action": "INVALID_RECEIPT_REJECTED",
+                    "media_id": media_id,
+                    "rejection_reason": rejection_reason,
+                    "extracted": extracted,
+                    "reply_text": reply_text,
+                }
+
+            amount_pkr = str(extracted.get("amount_pkr_str") or extracted.get("amount_pkr") or "0.00")
+            try:
+                amount_dec = Decimal(re.sub(r"[^\d.]", "", amount_pkr) or "0.00").quantize(Decimal("0.01"))
+            except Exception:
+                amount_dec = Decimal("0.00")
+            amount_pkr = str(amount_dec)
+
+            bank_name = str(extracted.get("bank_name") or "").strip()
+            tid = str(extracted.get("transaction_id") or "").strip()
+            receipt_date = str(extracted.get("date") or "").strip()
+            extraction_source = str(extracted.get("extraction_source") or "gemini_vision")
 
             cust_id = matched_customer.id if matched_customer else f"UNREG-{sender_phone}"
 
-            existing_rcpts = sheets_service.read_records("ReceiptQueue")
-            existing_nums = [
-                int(r["id"].split("-")[1])
-                for r in existing_rcpts
-                if r.get("id", "").startswith("RCPT-") and r.get("id", "").split("-")[1].isdigit()
-            ]
-            next_num = max(existing_nums, default=0) + 1
-            rcpt_id = f"RCPT-{next_num:03d}"
+            try:
+                existing_rcpts = sheets_service.read_records("ReceiptQueue")
+                existing_nums = [
+                    int(r["id"].split("-")[1])
+                    for r in existing_rcpts
+                    if r.get("id", "").startswith("RCPT-") and r.get("id", "").split("-")[1].isdigit()
+                ]
+                next_num = max(existing_nums, default=0) + 1
+                rcpt_id = f"RCPT-{next_num:03d}"
 
-            now_iso = datetime.utcnow().isoformat()
-            rcpt_entry = {
-                "id": rcpt_id,
-                "customer_id": cust_id,
-                "claimed_amount": amount_pkr,
-                "payment_date": now_iso,
-                "channel": bank_name or "WHATSAPP",
-                "transaction_reference": tid or f"WA-MEDIA-{media_id}",
-                "receipt_image_url": f"https://graph.facebook.com/{settings.WHATSAPP_API_VERSION}/{media_id}",
-                "notes": caption or "رسید بذریعہ واٹس ایپ",
-                "status": ReceiptStatus.PENDING_VERIFICATION.value,
-            }
-            sheets_service.append_record("ReceiptQueue", rcpt_entry)
+                now_iso = datetime.utcnow().isoformat()
+                rcpt_entry = {
+                    "id": rcpt_id,
+                    "customer_id": cust_id,
+                    "claimed_amount": amount_pkr,
+                    "payment_date": receipt_date or now_iso,
+                    "channel": bank_name or "WHATSAPP",
+                    "transaction_reference": tid or f"WA-MEDIA-{media_id}",
+                    "receipt_image_url": f"https://graph.facebook.com/{settings.WHATSAPP_API_VERSION}/{media_id}",
+                    "notes": caption or "رسید بذریعہ واٹس ایپ",
+                    "status": ReceiptStatus.PENDING_VERIFICATION.value,
+                }
+                sheets_service.append_record("ReceiptQueue", rcpt_entry)
 
-            # Log into Payment_Slips tab as Pending Verification
-            slip_entry = {
-                "id": rcpt_id,
-                "customer_id": cust_id,
-                "sender_phone": sender_phone,
-                "amount_pkr": amount_pkr,
-                "bank_name": bank_name or "Unknown",
-                "tid": tid or f"WA-MEDIA-{media_id}",
-                "media_id": media_id,
-                "status": "Pending Verification",
-                "extraction_source": extraction_source,
-                "notes": caption or "WhatsApp Payment Slip",
-                "submitted_at": now_iso,
-            }
-            sheets_service.append_or_create_record(
-                "Payment_Slips",
-                [
-                    "slip_id", "customer_id", "sender_phone", "amount_pkr", "bank_name",
-                    "tid", "media_id", "status", "extraction_source", "notes", "submitted_at",
-                ],
-                slip_entry,
-            )
+                # Log into Payment_Slips tab as Pending Verification
+                sheets_service.log_payment_slip(
+                    slip_id=rcpt_id,
+                    customer_id=cust_id,
+                    sender_phone=sender_phone,
+                    amount_pkr=amount_pkr,
+                    bank_name=bank_name or "Unknown",
+                    tid=tid or f"WA-MEDIA-{media_id}",
+                    receipt_date=receipt_date or now_iso[:10],
+                    media_id=media_id,
+                    status="Pending Verification",
+                    extraction_source=extraction_source,
+                    notes=caption or "WhatsApp Payment Slip",
+                    submitted_at=now_iso,
+                )
 
-            amt_display = f"PKR {Decimal(amount_pkr):,.2f}" if Decimal(amount_pkr) > Decimal("0") else ("تصدیق طلب" if urdu else "Tasdeeq talab")
+                # Record in AuditLog
+                sheets_service.append_record("AuditLog", {
+                    "id": f"AUD-{uuid.uuid4().hex[:8].upper()}",
+                    "timestamp": now_iso,
+                    "actor_name": f"WHATSAPP-{cust_id}",
+                    "actor_role": "CUSTOMER",
+                    "action": AuditAction.CREATE.value,
+                    "entity_type": "PAYMENT_SLIP",
+                    "entity_id": rcpt_id,
+                    "details": f"Verified WhatsApp receipt {rcpt_id}: PKR {amount_pkr}, Bank={bank_name or 'N/A'}, TID={tid or 'N/A'}",
+                    "details_ur": f"واٹس ایپ رسید {rcpt_id} ({bank_name or 'بینک'} - PKR {amount_pkr}) تصدیق کے لیے درج کی گئی",
+                })
+            except Exception as exc:
+                logger.error("Google Sheets error while saving verified payment slip from %s: %s", sender_phone, exc, exc_info=True)
+                err_reply = (
+                    "معذرت! آپ کی رسید کی تصدیق ہو گئی تھی مگر سسٹم ریکارڈ میں محفوظ کرتے وقت تکنیکی خرابی پیش آئی۔ "
+                    f"برائے مہربانی منیجر {settings.MANAGER_NAME} سے رابطہ کریں۔"
+                    if urdu
+                    else
+                    "Maaf kijiyega! Aap ki payment slip record mein save karte waqt technical masla aaya hai. "
+                    f"Baraye meherbani dobara bhejein ya Manager {settings.MANAGER_NAME} se rabta karein."
+                )
+                return {
+                    "action": "RECEIPT_SHEET_ERROR",
+                    "customer_id": cust_id,
+                    "media_id": media_id,
+                    "error": str(exc),
+                    "reply_text": err_reply,
+                }
+
+            amt_display = f"PKR {amount_dec:,.2f}" if amount_dec > Decimal("0") else ("تصدیق طلب" if urdu else "Tasdeeq talab")
             bank_display = bank_name or ("واٹس ایپ رسید" if urdu else "Bank tasdeeq baqi")
             tid_display = tid or media_id or rcpt_id
 

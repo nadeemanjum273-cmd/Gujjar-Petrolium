@@ -337,7 +337,7 @@ class MockSpreadsheet:
         # 8. Payment_Slips
         headers_slips = [
             "slip_id", "customer_id", "sender_phone", "amount_pkr", "bank_name",
-            "tid", "media_id", "status", "extraction_source", "notes", "submitted_at",
+            "tid", "receipt_date", "media_id", "status", "extraction_source", "notes", "submitted_at",
         ]
         self.worksheets_dict["Payment_Slips"] = MockWorksheet("Payment_Slips", headers_slips, [])
 
@@ -763,14 +763,18 @@ class GoogleSheetsService:
         ]
 
         with self._lock:
-            ws = self._get_or_create_chat_logs_worksheet()
-            self._execute_with_retry(
-                "append to Chat_Logs",
-                ws.append_row,
-                row_values,
-                value_input_option="USER_ENTERED",
-            )
-            self._cache.pop(self.CHAT_LOGS_TAB, None)
+            try:
+                ws = self._get_or_create_chat_logs_worksheet()
+                self._execute_with_retry(
+                    "append to Chat_Logs",
+                    ws.append_row,
+                    row_values,
+                    value_input_option="USER_ENTERED",
+                )
+                self._cache.pop(self.CHAT_LOGS_TAB, None)
+            except Exception as exc:
+                logger.error("Google Sheets Chat_Logs append failed for %s: %s", normalized_phone, exc, exc_info=True)
+                raise
 
         return {
             "timestamp": timestamp,
@@ -782,7 +786,114 @@ class GoogleSheetsService:
             "media_info": clean_media,
         }
 
-    def fetch_whatsapp_conversations(self) -> List[Dict[str, Any]]:
+    PAYMENT_SLIPS_TAB = "Payment_Slips"
+    PAYMENT_SLIPS_HEADERS = [
+        "slip_id",
+        "customer_id",
+        "sender_phone",
+        "amount_pkr",
+        "bank_name",
+        "tid",
+        "receipt_date",
+        "media_id",
+        "status",
+        "extraction_source",
+        "notes",
+        "submitted_at",
+    ]
+
+    def _get_or_create_payment_slips_worksheet(self) -> Any:
+        ws = self._worksheet_cache.get(self.PAYMENT_SLIPS_TAB)
+        if ws is not None:
+            return ws
+        try:
+            ws = self._spreadsheet.worksheet(self.PAYMENT_SLIPS_TAB)
+            row1 = ws.row_values(1)
+            if not row1:
+                ws.append_row(self.PAYMENT_SLIPS_HEADERS, value_input_option="USER_ENTERED")
+            self._worksheet_cache[self.PAYMENT_SLIPS_TAB] = ws
+            return ws
+        except Exception:
+            if self._is_mock:
+                ws = MockWorksheet(self.PAYMENT_SLIPS_TAB, self.PAYMENT_SLIPS_HEADERS, [])
+                self._spreadsheet.worksheets_dict[self.PAYMENT_SLIPS_TAB] = ws
+                self._worksheet_cache[self.PAYMENT_SLIPS_TAB] = ws
+                return ws
+            if hasattr(self._spreadsheet, "add_worksheet"):
+                ws = self._spreadsheet.add_worksheet(
+                    title=self.PAYMENT_SLIPS_TAB,
+                    rows="2000",
+                    cols=str(len(self.PAYMENT_SLIPS_HEADERS)),
+                )
+                ws.append_row(self.PAYMENT_SLIPS_HEADERS, value_input_option="USER_ENTERED")
+                self._worksheet_cache[self.PAYMENT_SLIPS_TAB] = ws
+                return ws
+            raise
+
+    def log_payment_slip(
+        self,
+        slip_id: str,
+        customer_id: str,
+        sender_phone: str,
+        amount_pkr: str,
+        bank_name: str,
+        tid: str,
+        receipt_date: str,
+        media_id: str,
+        status: str,
+        extraction_source: str,
+        notes: str,
+        submitted_at: str,
+    ) -> Dict[str, Any]:
+        """
+        Persist a verified payment receipt into the `Payment_Slips` tab with explicit error logging.
+        Auto-creates `Payment_Slips` if missing in Google Sheets.
+        """
+        row_values = [
+            str(slip_id),
+            str(customer_id),
+            str(sender_phone),
+            str(amount_pkr),
+            str(bank_name),
+            str(tid),
+            str(receipt_date),
+            str(media_id),
+            str(status),
+            str(extraction_source),
+            str(notes),
+            str(submitted_at),
+        ]
+        with self._lock:
+            try:
+                ws = self._get_or_create_payment_slips_worksheet()
+                self._execute_with_retry(
+                    "append to Payment_Slips",
+                    ws.append_row,
+                    row_values,
+                    value_input_option="USER_ENTERED",
+                )
+                self._cache.pop(self.PAYMENT_SLIPS_TAB, None)
+            except Exception as exc:
+                logger.error("Google Sheets Payment_Slips append failed for %s: %s", slip_id, exc, exc_info=True)
+                raise
+
+        return {
+            "id": slip_id,
+            "slip_id": slip_id,
+            "customer_id": customer_id,
+            "sender_phone": sender_phone,
+            "amount_pkr": amount_pkr,
+            "bank_name": bank_name,
+            "tid": tid,
+            "receipt_date": receipt_date,
+            "media_id": media_id,
+            "status": status,
+            "extraction_source": extraction_source,
+            "notes": notes,
+            "submitted_at": submitted_at,
+        }
+
+    def fetch_whatsapp_conversations(self, bypass_cache: bool = False) -> List[Dict[str, Any]]:
         """
         Read `Chat_Logs` and group messages by Phone (sorted by latest activity first).
         Returns conversations with phone, customer_name, last_message, last_timestamp,
@@ -791,7 +902,7 @@ class GoogleSheetsService:
         now = time.time()
         all_rows: List[List[str]] = []
 
-        if self.CHAT_LOGS_TAB in self._cache:
+        if not bypass_cache and self.CHAT_LOGS_TAB in self._cache:
             ts, cached_rows = self._cache[self.CHAT_LOGS_TAB]
             if now - ts < self._cache_ttl:
                 raw_records = [dict(r) for r in cached_rows]
@@ -805,8 +916,8 @@ class GoogleSheetsService:
                 ws = self._get_or_create_chat_logs_worksheet()
                 all_rows = ws.get_all_values()
             except Exception as exc:
-                logger.warning("Failed to read Chat_Logs: %s", exc)
-                return []
+                logger.error("Failed to read Chat_Logs from Google Sheets: %s", exc, exc_info=True)
+                raise
 
             if len(all_rows) <= 1:
                 self._cache[self.CHAT_LOGS_TAB] = (now, [])
@@ -816,22 +927,25 @@ class GoogleSheetsService:
             header_idx = {h: i for i, h in enumerate(headers) if h}
             raw_records = []
             for row in all_rows[1:]:
-                def _get(col: str, default_idx: int) -> str:
-                    idx = header_idx.get(col, default_idx)
-                    return str(row[idx]).strip() if idx < len(row) else ""
+                def _get(aliases: Tuple[str, ...], default_idx: int) -> str:
+                    for col in aliases:
+                        if col in header_idx:
+                            idx = header_idx[col]
+                            return str(row[idx]).strip() if idx < len(row) else ""
+                    return str(row[default_idx]).strip() if default_idx < len(row) else ""
 
-                phone_val = _get("phone", 1)
-                msg_val = _get("message_text", 5)
+                phone_val = _get(("phone", "phone_number", "sender_phone"), 1)
+                msg_val = _get(("message_text", "message", "text", "body"), 5)
                 if not phone_val and not msg_val:
                     continue
                 raw_records.append({
-                    "timestamp": _get("timestamp", 0),
+                    "timestamp": _get(("timestamp", "time", "created_at"), 0),
                     "phone": phone_val,
-                    "customer_name": _get("customer_name", 2),
-                    "direction": _get("direction", 3).upper() or "INBOUND",
-                    "sender_type": _get("sender_type", 4) or "Customer",
+                    "customer_name": _get(("customer_name", "name"), 2),
+                    "direction": _get(("direction",), 3).upper() or "INBOUND",
+                    "sender_type": _get(("sender_type", "sender"), 4) or "Customer",
                     "message_text": msg_val,
-                    "media_info": _get("media_info", 6),
+                    "media_info": _get(("media_info", "media"), 6),
                 })
             self._cache[self.CHAT_LOGS_TAB] = (now, raw_records)
 

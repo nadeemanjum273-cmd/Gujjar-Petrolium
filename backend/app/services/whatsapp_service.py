@@ -622,7 +622,7 @@ class WhatsAppService:
                 media_info=inbound_media_info,
             )
         except Exception as exc:
-            logger.warning("Failed to log inbound WhatsApp message to Chat_Logs: %s", exc)
+            logger.error("Failed to log inbound WhatsApp message to Chat_Logs: %s", exc, exc_info=True)
 
         result = assistant_service.handle_inbound_message(
             message_payload=message_payload,
@@ -653,7 +653,7 @@ class WhatsAppService:
                     media_info=f"wamid:{out_wamid}" if out_wamid else "",
                 )
             except Exception as exc:
-                logger.warning("Failed to log AI Bot reply to Chat_Logs: %s", exc)
+                logger.error("Failed to log AI Bot reply to Chat_Logs: %s", exc, exc_info=True)
         else:
             result["reply_sent"] = False
 

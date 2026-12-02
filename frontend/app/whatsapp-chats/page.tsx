@@ -16,7 +16,7 @@ import {
 } from 'lucide-react';
 import { AppShell } from '@/components/layout/AppShell';
 import { LoadingSpinner } from '@/components/ui/LoadingSpinner';
-import { api } from '@/lib/api';
+import { api, getApiBaseUrl } from '@/lib/api';
 import { formatKarachiDateTime } from '@/lib/formatters';
 import { useLanguage } from '@/lib/LanguageContext';
 import { WhatsAppConversation } from '@/types';
@@ -51,9 +51,11 @@ export default function LiveWhatsAppChatsPage() {
         return data && data.length > 0 ? data[0].phone : null;
       });
     } catch (err: any) {
-      if (!isBackground) {
-        setError(err?.message || 'Unable to load WhatsApp chats from backend.');
-      }
+      const target = getApiBaseUrl() || 'same-origin';
+      setError(
+        err?.message ||
+          `Unable to reach backend API at ${target}. Please verify NEXT_PUBLIC_API_URL / NEXT_PUBLIC_BACKEND_URL.`
+      );
     } finally {
       setLoading(false);
       setRefreshing(false);
@@ -165,9 +167,18 @@ export default function LiveWhatsAppChatsPage() {
 
         {/* Alerts */}
         {error && (
-          <div className="flex items-center gap-2.5 p-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 text-xs font-semibold">
-            <AlertCircle className="w-4 h-4 flex-shrink-0 text-rose-600" />
-            <span>{error}</span>
+          <div className="flex items-center justify-between gap-3 p-3.5 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 text-xs font-semibold">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <AlertCircle className="w-4 h-4 flex-shrink-0 text-rose-600" />
+              <span className="break-words">{error}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => loadChats(false)}
+              className="px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-[11px] font-bold flex-shrink-0 cursor-pointer"
+            >
+              {isUrdu ? 'دوبارہ کوشش کریں' : 'Retry'}
+            </button>
           </div>
         )}
         {successNotice && (

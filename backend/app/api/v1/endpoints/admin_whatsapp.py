@@ -49,7 +49,14 @@ class AdminWhatsAppReplyRequest(BaseModel):
 
 
 def _get_whatsapp_chats_handler() -> APIResponse[List[Dict[str, Any]]]:
-    conversations = sheets_service.fetch_whatsapp_conversations()
+    try:
+        conversations = sheets_service.fetch_whatsapp_conversations(bypass_cache=True)
+    except Exception as exc:
+        logger.error("Failed to fetch WhatsApp conversations from Chat_Logs: %s", exc, exc_info=True)
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"Failed to read Chat_Logs from Google Sheets: {exc}",
+        )
     return APIResponse(
         message=f"Loaded {len(conversations)} WhatsApp conversation(s)",
         message_ur=f"{len(conversations)} واٹس ایپ گفتگو لوڈ ہو گئیں",
