@@ -74,3 +74,20 @@ DEFAULT_MANAGER_NAME = "Muhammad Asad"
 DEFAULT_CURRENCY = "PKR"
 DEFAULT_TIMEZONE = "Asia/Karachi"
 DEFAULT_LANGUAGE = "ur"
+
+DEFAULT_BANK_ACCOUNTS = [
+    {
+        "bank_name": "Meezan Bank Ltd",
+        "bank_name_ur": "میزان بینک لمیٹڈ",
+        "account_title": "Gujjar Petrolium Kot Gujjran",
+        "account_number": "PK44MEZN0001234567890123",
+        "branch_name": "Kot Gujjran Branch",
+    },
+    {
+        "bank_name": "Habib Bank Limited (HBL)",
+        "bank_name_ur": "حبیب بینک لمیٹڈ",
+        "account_title": "Muhammad Asad",
+        "account_number": "PK60HABB0009876543210123",
+        "branch_name": "Gujranwala Cantt Branch",
+    },
+]

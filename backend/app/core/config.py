@@ -57,11 +57,11 @@ class Settings(BaseSettings):
     SCHEDULER_HOUR_PKT: int = 10
     SCHEDULER_MINUTE_PKT: int = 0
 
-    # Google Sheets Integration (Phase 2 reserved)
+    # Google Sheets Integration (Phase 2)
     GOOGLE_SHEETS_SPREADSHEET_ID: str = "placeholder_spreadsheet_id_abc123"
     GOOGLE_SERVICE_ACCOUNT_JSON: str = "./credentials/google-service-account.json"
     GOOGLE_SERVICE_ACCOUNT_INFO: Optional[str] = None
-    GOOGLE_SHEETS_USE_MOCK: bool = True
+    GOOGLE_SHEETS_USE_MOCK: bool = False
 
     # Meta WhatsApp Cloud API (Phase 4)
     WHATSAPP_API_VERSION: str = "v20.0"

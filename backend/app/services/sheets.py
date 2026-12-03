@@ -396,12 +396,18 @@ class MockSpreadsheet:
 
 def _find_service_account_file() -> Optional[str]:
     """Finds the service account credentials JSON file in various candidate paths."""
+    from pathlib import Path
+
+    current_file = Path(__file__).resolve()
+    backend_root = current_file.parents[2]
+    repo_root = current_file.parents[3]
     candidates = [
         settings.GOOGLE_SERVICE_ACCOUNT_JSON,
         os.path.abspath(settings.GOOGLE_SERVICE_ACCOUNT_JSON),
+        str(backend_root / "gujjar-petrolium-d63c4966a7e6.json"),
+        str(repo_root / "gujjar-petrolium-d63c4966a7e6.json"),
         os.path.join(os.getcwd(), "gujjar-petrolium-d63c4966a7e6.json"),
         os.path.join(os.getcwd(), "..", "gujjar-petrolium-d63c4966a7e6.json"),
-        r"c:\Users\HP-PC\Desktop\Antigravity\Gujjar Petrolium\gujjar-petrolium-d63c4966a7e6.json",
     ]
     for c in candidates:
         if c and os.path.exists(c):
@@ -417,54 +423,79 @@ class GoogleSheetsService:
         self._lock = threading.Lock()
         self._client: Any = None
         self._spreadsheet: Any = None
-        self._is_mock = True
+        self._is_mock = False
+        self._connection_error: Optional[str] = None
         self._cache: Dict[str, Tuple[float, List[Dict[str, Any]]]] = {}
         self._cache_ttl = 15.0  # 15s in-memory cache to prevent Google 60 req/min quota exhaustion
         self._worksheet_cache: Dict[str, Any] = {}
         self._init_connection()
 
     def _init_connection(self):
-        """Initializes connection to live Google Sheets API or falls back to test mock."""
-        use_mock = settings.GOOGLE_SHEETS_USE_MOCK
-        creds_file = _find_service_account_file()
+        """
+        Initializes connection to live Google Sheets API.
+        Uses MockSpreadsheet ONLY when GOOGLE_SHEETS_USE_MOCK=True.
+        Never falls back to demo/mock data in LIVE mode.
+        """
+        self._connection_error = None
+        if settings.GOOGLE_SHEETS_USE_MOCK:
+            self._spreadsheet = MockSpreadsheet()
+            self._is_mock = True
+            logger.info("Operating in Google Sheets Mock Mode (GOOGLE_SHEETS_USE_MOCK=True).")
+            return
+
+        self._is_mock = False
+        self._spreadsheet = None
 
         has_valid_sheet_id = (
             bool(settings.GOOGLE_SHEETS_SPREADSHEET_ID)
             and settings.GOOGLE_SHEETS_SPREADSHEET_ID != "placeholder_spreadsheet_id_abc123"
         )
+        if not has_valid_sheet_id:
+            self._connection_error = "GOOGLE_SHEETS_SPREADSHEET_ID is not configured."
+            logger.critical("Google Sheets LIVE mode failed: %s", self._connection_error)
+            return
 
-        if not use_mock and has_valid_sheet_id:
-            # Check if JSON content is provided via env var (ideal for Vercel/cloud)
-            if settings.GOOGLE_SERVICE_ACCOUNT_INFO:
-                try:
-                    import gspread
-                    info = json.loads(settings.GOOGLE_SERVICE_ACCOUNT_INFO)
-                    self._client = gspread.service_account_from_dict(info)
-                    self._spreadsheet = self._client.open_by_key(settings.GOOGLE_SHEETS_SPREADSHEET_ID)
-                    self._is_mock = False
-                    logger.info(f"Connected to live Google Spreadsheet via service account info: '{self._spreadsheet.title}' (ID: {settings.GOOGLE_SHEETS_SPREADSHEET_ID[:8]}***)")
-                    return
-                except Exception as e:
-                    logger.warning(
-                        f"Failed to connect using GOOGLE_SERVICE_ACCOUNT_INFO ({type(e).__name__}: {str(e)}). Falling back."
-                    )
-            # Check if JSON file exists on filesystem
-            elif creds_file:
-                try:
-                    import gspread
-                    self._client = gspread.service_account(filename=creds_file)
-                    self._spreadsheet = self._client.open_by_key(settings.GOOGLE_SHEETS_SPREADSHEET_ID)
-                    self._is_mock = False
-                    logger.info(f"Connected to live Google Spreadsheet: '{self._spreadsheet.title}' (ID: {settings.GOOGLE_SHEETS_SPREADSHEET_ID[:8]}***)")
-                    return
-                except Exception as e:
-                    logger.warning(
-                        f"Failed to connect to live Google Sheets ({type(e).__name__}: {str(e)}). Falling back to mock."
-                    )
+        if settings.GOOGLE_SERVICE_ACCOUNT_INFO:
+            try:
+                import gspread
+                info = json.loads(settings.GOOGLE_SERVICE_ACCOUNT_INFO)
+                self._client = gspread.service_account_from_dict(info)
+                self._spreadsheet = self._client.open_by_key(settings.GOOGLE_SHEETS_SPREADSHEET_ID)
+                logger.info(
+                    f"Connected to live Google Spreadsheet via service account info: '{self._spreadsheet.title}' (ID: {settings.GOOGLE_SHEETS_SPREADSHEET_ID[:8]}***)"
+                )
+                return
+            except Exception as e:
+                self._connection_error = f"GOOGLE_SERVICE_ACCOUNT_INFO error: {type(e).__name__}: {e}"
+                logger.critical("Failed to connect using GOOGLE_SERVICE_ACCOUNT_INFO: %s", self._connection_error)
+                return
 
-        self._spreadsheet = MockSpreadsheet()
-        self._is_mock = True
-        logger.info("Operating in Google Sheets Safe Mock Mode.")
+        creds_file = _find_service_account_file()
+        if creds_file:
+            try:
+                import gspread
+                self._client = gspread.service_account(filename=creds_file)
+                self._spreadsheet = self._client.open_by_key(settings.GOOGLE_SHEETS_SPREADSHEET_ID)
+                logger.info(
+                    f"Connected to live Google Spreadsheet: '{self._spreadsheet.title}' (ID: {settings.GOOGLE_SHEETS_SPREADSHEET_ID[:8]}***)"
+                )
+                return
+            except Exception as e:
+                self._connection_error = f"Service account file connection error: {type(e).__name__}: {e}"
+                logger.critical("Failed to connect to live Google Sheets: %s", self._connection_error)
+                return
+
+        self._connection_error = "No Google Service Account credentials (GOOGLE_SERVICE_ACCOUNT_INFO or JSON file) found."
+        logger.critical("Google Sheets LIVE mode failed: %s", self._connection_error)
+
+    def _ensure_spreadsheet(self) -> Any:
+        if self._spreadsheet is None and not self._is_mock:
+            self._init_connection()
+        if self._spreadsheet is None:
+            raise GoogleSheetsAPIError(
+                self._connection_error or "Live Google Sheets connection is not initialized."
+            )
+        return self._spreadsheet
 
     @property
     def is_mock(self) -> bool:
@@ -511,23 +542,17 @@ class GoogleSheetsService:
             logical_to_col_idx: Dict mapping canonical field -> 0-based column index
             actual_row1_headers: List of exact column header strings in row 1
         """
+        spreadsheet = self._ensure_spreadsheet()
         worksheet = self._worksheet_cache.get(tab_name)
         if not worksheet:
             try:
-                worksheet = self._spreadsheet.worksheet(tab_name)
+                worksheet = spreadsheet.worksheet(tab_name)
                 self._worksheet_cache[tab_name] = worksheet
             except Exception as e:
                 err_str = str(e).lower()
                 if "429" in err_str or "quota" in err_str:
-                    logger.warning(f"Google Sheets 429 quota hit for '{tab_name}'. Using safe fallback.")
-                    mock_ws = MockSpreadsheet().worksheets_dict.get(tab_name)
-                    if mock_ws:
-                        worksheet = mock_ws
-                        self._worksheet_cache[tab_name] = worksheet
-                    else:
-                        raise SchemaValidationError(f"Google Sheets rate limit reached: {e}") from e
-                else:
-                    raise SchemaValidationError(f"Required Google Sheets tab '{tab_name}' does not exist in spreadsheet.") from e
+                    raise SchemaValidationError(f"Google Sheets rate limit reached for '{tab_name}': {e}") from e
+                raise SchemaValidationError(f"Required Google Sheets tab '{tab_name}' does not exist in spreadsheet.") from e
 
         required_logical_fields = SHEET_SCHEMAS.get(tab_name)
         if not required_logical_fields:
@@ -619,23 +644,6 @@ class GoogleSheetsService:
             if ("429" in err_str or "quota" in err_str) and tab_name in self._cache:
                 logger.warning(f"Quota exceeded, serving cached records for '{tab_name}'.")
                 return [dict(r) for r in self._cache[tab_name][1]]
-            # Safe mock fallback if Google 429 hits before any cache is established
-            if "429" in err_str or "quota" in err_str:
-                logger.warning(f"Quota hit for '{tab_name}' with no prior cache, falling back to mock.")
-                mock_ws = MockSpreadsheet().worksheets_dict.get(tab_name)
-                if mock_ws:
-                    mock_vals = mock_ws.get_all_values()
-                    _, log_cols, _ = self.validate_tab_and_headers(tab_name)
-                    rec = []
-                    for row_num, row_data in enumerate(mock_vals[1:], start=2):
-                        item = {}
-                        for fld, cidx in log_cols.items():
-                            val = row_data[cidx] if cidx < len(row_data) else ""
-                            item[fld] = str(val).strip()
-                        item["_row_number"] = row_num
-                        rec.append(item)
-                    self._cache[tab_name] = (now, rec)
-                    return rec
             raise
 
     # --------------------------------------------------------------------------
@@ -646,7 +654,8 @@ class GoogleSheetsService:
         try:
             if tab_name in SHEET_SCHEMAS:
                 return self.read_records(tab_name)
-            ws = self._worksheet_cache.get(tab_name) or self._spreadsheet.worksheet(tab_name)
+            spreadsheet = self._ensure_spreadsheet()
+            ws = self._worksheet_cache.get(tab_name) or spreadsheet.worksheet(tab_name)
             self._worksheet_cache[tab_name] = ws
             all_values = ws.get_all_values()
             if len(all_values) <= 1:
@@ -697,11 +706,12 @@ class GoogleSheetsService:
     ]
 
     def _get_or_create_chat_logs_worksheet(self) -> Any:
+        spreadsheet = self._ensure_spreadsheet()
         ws = self._worksheet_cache.get(self.CHAT_LOGS_TAB)
         if ws is not None:
             return ws
         try:
-            ws = self._spreadsheet.worksheet(self.CHAT_LOGS_TAB)
+            ws = spreadsheet.worksheet(self.CHAT_LOGS_TAB)
             row1 = ws.row_values(1)
             if not row1:
                 ws.append_row(self.CHAT_LOGS_HEADERS, value_input_option="USER_ENTERED")
@@ -710,11 +720,11 @@ class GoogleSheetsService:
         except Exception:
             if self._is_mock:
                 ws = MockWorksheet(self.CHAT_LOGS_TAB, self.CHAT_LOGS_HEADERS, [])
-                self._spreadsheet.worksheets_dict[self.CHAT_LOGS_TAB] = ws
+                spreadsheet.worksheets_dict[self.CHAT_LOGS_TAB] = ws
                 self._worksheet_cache[self.CHAT_LOGS_TAB] = ws
                 return ws
-            if hasattr(self._spreadsheet, "add_worksheet"):
-                ws = self._spreadsheet.add_worksheet(
+            if hasattr(spreadsheet, "add_worksheet"):
+                ws = spreadsheet.add_worksheet(
                     title=self.CHAT_LOGS_TAB,
                     rows="2000",
                     cols=str(len(self.CHAT_LOGS_HEADERS)),
@@ -803,11 +813,12 @@ class GoogleSheetsService:
     ]
 
     def _get_or_create_payment_slips_worksheet(self) -> Any:
+        spreadsheet = self._ensure_spreadsheet()
         ws = self._worksheet_cache.get(self.PAYMENT_SLIPS_TAB)
         if ws is not None:
             return ws
         try:
-            ws = self._spreadsheet.worksheet(self.PAYMENT_SLIPS_TAB)
+            ws = spreadsheet.worksheet(self.PAYMENT_SLIPS_TAB)
             row1 = ws.row_values(1)
             if not row1:
                 ws.append_row(self.PAYMENT_SLIPS_HEADERS, value_input_option="USER_ENTERED")
@@ -816,11 +827,11 @@ class GoogleSheetsService:
         except Exception:
             if self._is_mock:
                 ws = MockWorksheet(self.PAYMENT_SLIPS_TAB, self.PAYMENT_SLIPS_HEADERS, [])
-                self._spreadsheet.worksheets_dict[self.PAYMENT_SLIPS_TAB] = ws
+                spreadsheet.worksheets_dict[self.PAYMENT_SLIPS_TAB] = ws
                 self._worksheet_cache[self.PAYMENT_SLIPS_TAB] = ws
                 return ws
-            if hasattr(self._spreadsheet, "add_worksheet"):
-                ws = self._spreadsheet.add_worksheet(
+            if hasattr(spreadsheet, "add_worksheet"):
+                ws = spreadsheet.add_worksheet(
                     title=self.PAYMENT_SLIPS_TAB,
                     rows="2000",
                     cols=str(len(self.PAYMENT_SLIPS_HEADERS)),

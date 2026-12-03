@@ -15,12 +15,17 @@ from decimal import Decimal
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from app.core.config import settings
-from app.core.constants import CustomerStatus, ReceiptStatus, AuditAction, TransactionType
+from app.core.constants import (
+    CustomerStatus,
+    ReceiptStatus,
+    AuditAction,
+    TransactionType,
+    DEFAULT_BANK_ACCOUNTS,
+)
 from app.services.sheets import sheets_service
 from app.services.customer_service import customer_service
 from app.services.ledger_service import ledger_service
 from app.services.gemini_service import gemini_vision_service
-from app.services.sample_data import SAMPLE_SETTINGS
 
 logger = logging.getLogger(__name__)
 
@@ -212,7 +217,7 @@ def get_station_metadata(settings_map: Optional[Dict[str, str]] = None) -> Dict[
         "timings_en": smap.get("operating_hours") or smap.get("timings") or "Open 24/7 (Rozana 24 ghante)",
         "timings_ur": smap.get("operating_hours_ur") or "روزانہ 24 گھنٹے کھلا ہے",
         "contact_phone": contact_phone,
-        "bank_accounts": SAMPLE_SETTINGS.bank_accounts,
+        "bank_accounts": DEFAULT_BANK_ACCOUNTS,
     }
 
 
@@ -236,11 +241,11 @@ def _build_fuel_rates_reply(rates: Dict[str, str], urdu: bool) -> str:
 
 def _build_bank_details_reply(info: Dict[str, Any], urdu: bool) -> str:
     banks_lines_ur = [
-        f"• {acct.bank_name_ur or acct.bank_name}: `{acct.account_number}` ({acct.account_title})"
+        f"• {acct.get('bank_name_ur') or acct['bank_name']}: `{acct['account_number']}` ({acct['account_title']})"
         for acct in info["bank_accounts"]
     ]
     banks_lines_roman = [
-        f"• {acct.bank_name}: `{acct.account_number}` ({acct.account_title})"
+        f"• {acct['bank_name']}: `{acct['account_number']}` ({acct['account_title']})"
         for acct in info["bank_accounts"]
     ]
 
@@ -347,19 +352,27 @@ def _lookup_customer_and_khata(
             if row_veh and row_veh in target_norms:
                 return None, row, False
 
-    # 3. Customer Name match (explicit extracted name or direct name token in message)
+    # 3. Customer Name match (explicit extracted name or direct name token overlap)
     if extracted_name:
         q_name = extracted_name.lower()
         for cust in customers:
             if q_name in cust.name.lower() or (cust.name_ur and extracted_name in cust.name_ur):
                 return cust, None, False
     else:
-        # Check if any customer's distinctive name words appear directly in text_body
+        # Score customers by matching distinctive name tokens so multi-word queries resolve accurately
         text_lower = text_body.lower()
+        ignore_tokens = {"khan", "sons", "goods", "transport", "service", "services", "demo", "khata", "btain", "batao", "batain"}
+        best_cust = None
+        best_score = 0
         for cust in customers:
-            tokens = [t.lower() for t in re.split(r"\s+", cust.name) if len(t) >= 4]
-            if any(re.search(rf"\b{re.escape(tok)}\b", text_lower) for tok in tokens if tok not in {"khan", "sons", "goods", "transport", "service"}):
-                return cust, None, False
+            clean_name = re.sub(r"\(demo\)", "", cust.name, flags=re.IGNORECASE).strip()
+            tokens = [t.lower() for t in re.split(r"[\s\-()]+", clean_name) if len(t) >= 4 and t.lower() not in ignore_tokens]
+            score = sum(1 for tok in tokens if re.search(rf"\b{re.escape(tok)}\b", text_lower))
+            if score > best_score:
+                best_score = score
+                best_cust = cust
+        if best_cust is not None and best_score > 0:
+            return best_cust, None, False
 
     # 4. If user explicitly supplied a vehicle/account/name and it wasn't found, do NOT substitute phone customer
     if explicit_identifier_given:
