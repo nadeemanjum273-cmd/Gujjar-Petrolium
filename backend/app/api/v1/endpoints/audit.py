@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 import dateutil.parser
 from fastapi import APIRouter, Depends
 from app.core.constants import AuditAction
-from app.core.security import require_authenticated
+from app.core.security import require_non_fueler
 from app.schemas.audit import AuditLog
 from app.schemas.common import APIResponse
 from app.services.sheets import sheets_service
@@ -42,7 +42,7 @@ def _row_to_audit(row: dict) -> AuditLog:
 
 @router.get("", response_model=APIResponse[List[AuditLog]])
 def list_audit_logs(
-    current_user: dict = Depends(require_authenticated),
+    current_user: dict = Depends(require_non_fueler),
 ) -> APIResponse[List[AuditLog]]:
     """Retrieve chronologically ordered audit logs from Google Sheets."""
     rows = sheets_service.read_records("AuditLog")

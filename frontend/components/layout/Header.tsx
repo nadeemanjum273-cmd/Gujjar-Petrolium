@@ -12,10 +12,12 @@ import {
   LogIn,
   Globe,
   ChevronDown,
+  Sparkles,
 } from 'lucide-react';
 import { BUSINESS_IDENTITY } from '@/lib/constants';
 import { getStoredUser, clearStoredAuth, UserProfile } from '@/lib/api';
 import { useLanguage, Language } from '@/lib/LanguageContext';
+import { triggerDashboardAssistant } from '@/components/dashboard/DashboardAssistant';
 
 export function Header({ onMenuToggle }: { onMenuToggle: () => void }) {
   const router = useRouter();
@@ -90,8 +92,18 @@ export function Header({ onMenuToggle }: { onMenuToggle: () => void }) {
         <span className="ltr-text font-semibold">{currentTime || '...'}</span>
       </div>
 
-      {/* Right / End: Compact Language Selector & User Profile */}
+      {/* Right / End: AI Assistant Quick Launch, Language Selector & User Profile */}
       <div className="flex items-center gap-1.5 sm:gap-3 flex-shrink-0">
+        <button
+          type="button"
+          onClick={triggerDashboardAssistant}
+          className="inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 rounded-xl bg-gradient-to-r from-slate-900 to-emerald-700 hover:from-slate-800 hover:to-emerald-600 text-white text-xs font-bold shadow-xs transition-all cursor-pointer"
+          title="Open AI Pump Assistant"
+        >
+          <Sparkles className="w-3.5 h-3.5 text-emerald-300" />
+          <span className="hidden sm:inline">{isUrdu ? 'AI اسسٹنٹ' : 'AI Assistant'}</span>
+        </button>
+
         {/* Language Selector Dropdown */}
         <div className="relative">
           <button
@@ -139,7 +151,7 @@ export function Header({ onMenuToggle }: { onMenuToggle: () => void }) {
             </div>
             <div className="text-right hidden xl:block">
               <div className="text-xs font-bold text-slate-800">{user.name}</div>
-              <div className="text-[10px] text-emerald-600 font-semibold">{t('managerTitle')}</div>
+              <div className="text-[10px] text-emerald-600 font-semibold">{user.role}</div>
             </div>
             <button
               onClick={handleLogout}

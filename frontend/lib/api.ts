@@ -17,6 +17,9 @@ import {
   APIResponse,
   WhatsAppConversation,
   WhatsAppManualReplyResponse,
+  AssistantCommandResponse,
+  StaffAccount,
+  StaffRole,
 } from '@/types';
 
 export function getApiBaseUrl(): string {
@@ -49,7 +52,7 @@ export interface UserProfile {
   id: string;
   username: string;
   name: string;
-  role: 'MANAGER' | 'STAFF' | 'READ_ONLY';
+  role: 'ADMIN' | 'MANAGER' | 'STAFF' | 'FUELER' | 'READ_ONLY';
 }
 
 export interface LoginResponseData {
@@ -98,9 +101,10 @@ async function fetchAPI<T>(endpoint: string, options?: RequestInit): Promise<T> 
   const baseUrl = getApiBaseUrl();
   const url = `${baseUrl}${API_PREFIX}${endpoint}`;
   const token = getStoredToken();
+  const isFormData = typeof FormData !== 'undefined' && options?.body instanceof FormData;
 
   const headers: Record<string, string> = {
-    'Content-Type': 'application/json',
+    ...(isFormData ? {} : { 'Content-Type': 'application/json' }),
     'X-Dev-Manager-Secret': DEV_SECRET,
     ...(token ? { Authorization: `Bearer ${token}` } : {}),
     ...(options?.headers as Record<string, string>),
@@ -265,5 +269,22 @@ export const api = {
     fetchAPI<WhatsAppManualReplyResponse>('/admin/whatsapp-reply', {
       method: 'POST',
       body: JSON.stringify({ phone, message }),
+    }),
+
+  // Multimodal AI Pump Assistant
+  sendAssistantCommand: (
+    payload: FormData | { message?: string; confirm?: boolean; pending_action?: Record<string, unknown> }
+  ) =>
+    fetchAPI<AssistantCommandResponse>('/assistant/command', {
+      method: 'POST',
+      body: payload instanceof FormData ? payload : JSON.stringify(payload),
+    }),
+
+  // Staff & Fueler Accounts (Manager/Admin)
+  getStaffAccounts: () => fetchAPI<StaffAccount[]>('/admin/staff'),
+  createStaffAccount: (payload: { username: string; name: string; password: string; role: StaffRole }) =>
+    fetchAPI<StaffAccount>('/admin/staff', {
+      method: 'POST',
+      body: JSON.stringify(payload),
     }),
 };

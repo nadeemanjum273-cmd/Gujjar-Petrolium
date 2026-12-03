@@ -185,8 +185,12 @@ class LedgerService:
         next_num = max(existing_nums, default=0) + 1
         txn_id = f"TXN-{next_num:05d}"
 
-        # Status determination: Manager entries are APPROVED immediately; operator entries may be PENDING
-        initial_status = TransactionStatus.APPROVED if actor_role == "MANAGER" else TransactionStatus.PENDING
+        # Status determination: Admin/Manager entries are APPROVED immediately; Fueler/Operator entries are PENDING
+        initial_status = (
+            TransactionStatus.APPROVED
+            if actor_role in ("ADMIN", "MANAGER")
+            else TransactionStatus.PENDING
+        )
         approved_by = actor_name if initial_status == TransactionStatus.APPROVED else None
 
         now = datetime.utcnow()

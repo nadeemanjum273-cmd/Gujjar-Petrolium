@@ -17,6 +17,8 @@ from app.schemas.common import HealthResponse, ErrorResponse, ErrorDetail
 from app.api.v1.router import api_router
 from app.api.v1.endpoints.webhook import public_router as webhook_public_router
 from app.api.v1.endpoints.admin_whatsapp import public_router as admin_whatsapp_public_router
+from app.api.v1.endpoints.admin_staff import public_router as admin_staff_public_router
+from app.api.v1.endpoints.assistant import public_router as assistant_public_router
 from contextlib import asynccontextmanager
 
 # Setup structured logger
@@ -141,6 +143,8 @@ def root_health():
 # ------------------------------------------------------------------------------
 app.include_router(webhook_public_router)
 app.include_router(admin_whatsapp_public_router)
+app.include_router(admin_staff_public_router)
+app.include_router(assistant_public_router)
 app.include_router(api_router, prefix=settings.API_V1_PREFIX)
 
 

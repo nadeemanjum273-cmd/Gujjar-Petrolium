@@ -50,8 +50,10 @@ class MessagingMode(str, Enum):
 
 
 class UserRole(str, Enum):
+    ADMIN = "ADMIN"
     MANAGER = "MANAGER"
     STAFF = "STAFF"
+    FUELER = "FUELER"
     READ_ONLY = "READ_ONLY"
 
 

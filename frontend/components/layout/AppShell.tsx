@@ -6,6 +6,7 @@ import { usePathname } from 'next/navigation';
 import { Sidebar } from './Sidebar';
 import { Header } from './Header';
 import { CrystalLiveTicker } from './CrystalLiveTicker';
+import { DashboardAssistant } from '@/components/dashboard/DashboardAssistant';
 import {
   LayoutDashboard,
   Users,
@@ -123,6 +124,9 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           {children}
         </main>
       </div>
+
+      {/* Multimodal AI Pump Assistant Widget */}
+      <DashboardAssistant />
 
       {/* Crystal HD Dancing Live Ticker (Pinned at Bottom) */}
       <CrystalLiveTicker />

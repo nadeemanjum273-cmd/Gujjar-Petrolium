@@ -49,6 +49,8 @@ class Settings(BaseSettings):
     MANAGER_PASSWORD: str = "Asad@Gujjar2026"
     STAFF_USERNAME: str = "operator"
     STAFF_PASSWORD: str = "Staff@Gujjar2026"
+    FUELER_USERNAME: str = "fueler"
+    FUELER_PASSWORD: str = "Fueler@Gujjar2026"
     VIEWER_USERNAME: str = "viewer"
     VIEWER_PASSWORD: str = "Viewer@Gujjar2026"
 

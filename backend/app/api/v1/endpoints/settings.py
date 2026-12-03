@@ -7,7 +7,7 @@ Restricts modifications to MANAGER role (Muhammad Asad) and logs audit events.
 from fastapi import APIRouter, Depends, HTTPException, status
 from app.core.config import settings as app_settings
 from app.core.constants import AuditAction
-from app.core.security import require_manager, require_authenticated
+from app.core.security import require_manager, require_non_fueler
 from app.schemas.settings import SystemSettings, SystemSettingsUpdate, BankAccountDetail
 from app.schemas.common import APIResponse
 from app.services.sheets import sheets_service
@@ -18,7 +18,7 @@ router = APIRouter(prefix="/settings", tags=["Settings"])
 
 @router.get("", response_model=APIResponse[SystemSettings])
 def get_settings(
-    current_user: dict = Depends(require_authenticated),
+    current_user: dict = Depends(require_non_fueler),
 ) -> APIResponse[SystemSettings]:
     """Retrieve pump metadata, recovery policies, and bank account numbers."""
     rows = sheets_service.read_records("Settings")

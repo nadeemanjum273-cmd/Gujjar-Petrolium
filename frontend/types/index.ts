@@ -267,3 +267,40 @@ export interface WhatsAppManualReplyResponse {
   dry_run: boolean;
   logged_message: WhatsAppChatMessage;
 }
+
+export type StaffRole = 'ADMIN' | 'MANAGER' | 'STAFF' | 'FUELER' | 'READ_ONLY';
+
+export interface StaffAccount {
+  user_id: string;
+  username: string;
+  name: string;
+  role: StaffRole;
+  is_active: boolean;
+}
+
+export interface AssistantConfirmationCard {
+  action_type: 'ADD_FUEL_ENTRY' | 'ADD_PAYMENT_SLIP';
+  customer_id: string;
+  customer_name: string;
+  vehicle_no?: string;
+  fuel_type?: string;
+  liters?: string;
+  rate?: string;
+  amount_pkr: string;
+  bank_name?: string;
+  transaction_id?: string;
+  date?: string;
+  target_status: string;
+  notes?: string;
+}
+
+export interface AssistantCommandResponse {
+  intent: string;
+  role: string;
+  requires_confirmation: boolean;
+  confirmed?: boolean;
+  confirmation_card?: AssistantConfirmationCard;
+  reply: string;
+  data?: Record<string, unknown> | null;
+  extracted?: Record<string, unknown>;
+}

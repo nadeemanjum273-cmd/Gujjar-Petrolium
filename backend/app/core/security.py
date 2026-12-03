@@ -260,9 +260,11 @@ def require_role(allowed_roles: List[UserRole]):
 
 
 # Role-specific dependencies
-require_manager = require_role([UserRole.MANAGER])
-require_staff_or_manager = require_role([UserRole.MANAGER, UserRole.STAFF])
-require_authenticated = require_role([UserRole.MANAGER, UserRole.STAFF, UserRole.READ_ONLY])
+require_manager = require_role([UserRole.ADMIN, UserRole.MANAGER])
+require_staff_or_manager = require_role([UserRole.ADMIN, UserRole.MANAGER, UserRole.STAFF])
+require_assistant_user = require_role([UserRole.ADMIN, UserRole.MANAGER, UserRole.STAFF, UserRole.FUELER])
+require_non_fueler = require_role([UserRole.ADMIN, UserRole.MANAGER, UserRole.STAFF, UserRole.READ_ONLY])
+require_authenticated = require_role([UserRole.ADMIN, UserRole.MANAGER, UserRole.STAFF, UserRole.FUELER, UserRole.READ_ONLY])
 
 # Backward-compatible alias for Phase 1-4 endpoints
 def verify_manager_write_access(

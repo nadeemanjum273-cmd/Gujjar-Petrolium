@@ -137,7 +137,7 @@ export default function LoginPage() {
             <p className="text-xs text-slate-400 text-center mb-3">
               ٹیسٹ اور جائزہ کیلئے پہلے سے مجاز اکاؤنٹس:
             </p>
-            <div className="grid grid-cols-3 gap-2">
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
               <button
                 type="button"
                 onClick={() => handleSelectDemoUser('asad', 'Asad@Gujjar2026')}
@@ -145,6 +145,14 @@ export default function LoginPage() {
               >
                 <div className="font-semibold text-emerald-400">محمد اسد</div>
                 <div className="text-[10px] text-slate-400">مجاز منیجر</div>
+              </button>
+              <button
+                type="button"
+                onClick={() => handleSelectDemoUser('fueler', 'Fueler@Gujjar2026')}
+                className="bg-slate-700/50 hover:bg-slate-700 text-slate-200 text-xs py-2 px-2 rounded-lg border border-slate-600 text-center transition-colors"
+              >
+                <div className="font-semibold text-teal-400">فیولر بوائے</div>
+                <div className="text-[10px] text-slate-400">FUELER</div>
               </button>
               <button
                 type="button"

@@ -691,6 +691,100 @@ class GoogleSheetsService:
                 logger.warning("Could not create/append optional tab '%s': %s", tab_name, exc)
                 return False
 
+    STAFF_USERS_TAB = "Staff_Users"
+    STAFF_USERS_HEADERS = [
+        "user_id",
+        "username",
+        "name",
+        "role",
+        "password_hash",
+        "is_active",
+        "created_at",
+    ]
+
+    def _get_or_create_staff_users_worksheet(self) -> Any:
+        spreadsheet = self._ensure_spreadsheet()
+        ws = self._worksheet_cache.get(self.STAFF_USERS_TAB)
+        if ws is not None:
+            return ws
+        try:
+            ws = spreadsheet.worksheet(self.STAFF_USERS_TAB)
+            row1 = ws.row_values(1)
+            if not row1:
+                ws.append_row(self.STAFF_USERS_HEADERS, value_input_option="USER_ENTERED")
+            self._worksheet_cache[self.STAFF_USERS_TAB] = ws
+            return ws
+        except Exception:
+            if self._is_mock:
+                ws = MockWorksheet(self.STAFF_USERS_TAB, self.STAFF_USERS_HEADERS, [])
+                spreadsheet.worksheets_dict[self.STAFF_USERS_TAB] = ws
+                self._worksheet_cache[self.STAFF_USERS_TAB] = ws
+                return ws
+            if hasattr(spreadsheet, "add_worksheet"):
+                ws = spreadsheet.add_worksheet(
+                    title=self.STAFF_USERS_TAB,
+                    rows="200",
+                    cols=str(len(self.STAFF_USERS_HEADERS)),
+                )
+                ws.append_row(self.STAFF_USERS_HEADERS, value_input_option="USER_ENTERED")
+                self._worksheet_cache[self.STAFF_USERS_TAB] = ws
+                return ws
+            raise
+
+    def read_staff_users(self) -> List[Dict[str, Any]]:
+        """Read dynamic Fueler/Staff accounts from Staff_Users tab if available."""
+        if self._is_mock and self._spreadsheet is None:
+            return []
+        try:
+            ws = self._get_or_create_staff_users_worksheet()
+            all_values = ws.get_all_values()
+            if len(all_values) <= 1:
+                return []
+            headers = [str(h).strip().lower() for h in all_values[0]]
+            idx_map = {h: i for i, h in enumerate(headers) if h}
+            users: List[Dict[str, Any]] = []
+            for row in all_values[1:]:
+                def _col(name: str, default_i: int) -> str:
+                    i = idx_map.get(name, default_i)
+                    return str(row[i]).strip() if i < len(row) else ""
+
+                uname = _col("username", 1)
+                if not uname:
+                    continue
+                users.append({
+                    "user_id": _col("user_id", 0),
+                    "username": uname,
+                    "name": _col("name", 2),
+                    "role": _col("role", 3).upper() or "FUELER",
+                    "password_hash": _col("password_hash", 4),
+                    "is_active": _col("is_active", 5).upper() in ("TRUE", "1", "YES", ""),
+                    "created_at": _col("created_at", 6),
+                })
+            return users
+        except Exception as exc:
+            logger.warning("Could not read Staff_Users tab: %s", exc)
+            return []
+
+    def append_staff_user(self, user_data: Dict[str, Any]) -> None:
+        """Persist a new Fueler/Staff account (with PBKDF2 hash) to Staff_Users tab."""
+        ws = self._get_or_create_staff_users_worksheet()
+        row_values = [
+            str(user_data.get("user_id", "")),
+            str(user_data.get("username", "")),
+            str(user_data.get("name", "")),
+            str(user_data.get("role", "FUELER")),
+            str(user_data.get("password_hash", "")),
+            "TRUE" if user_data.get("is_active", True) else "FALSE",
+            str(user_data.get("created_at", "")),
+        ]
+        with self._lock:
+            self._execute_with_retry(
+                "append to Staff_Users",
+                ws.append_row,
+                row_values,
+                value_input_option="USER_ENTERED",
+            )
+
     # --------------------------------------------------------------------------
     # Chat_Logs Helpers (Live WhatsApp Chat Viewer & Human Takeover)
     # --------------------------------------------------------------------------
