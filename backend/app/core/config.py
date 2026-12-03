@@ -38,6 +38,7 @@ class Settings(BaseSettings):
     BACKEND_URL: str = "http://localhost:8000"
     FRONTEND_URL: str = "http://localhost:3000"
     ALLOWED_ORIGINS: str = "http://localhost:3000,http://127.0.0.1:3000"
+    CORS_ORIGINS: str = ""
 
     # Auth & Security (Phase 5)
     SECRET_KEY: str = "dev-secret-key-guijar-petrolium-min-32-chars-2026"
@@ -100,9 +101,32 @@ class Settings(BaseSettings):
 
     @property
     def cors_origins(self) -> List[str]:
-        if not self.ALLOWED_ORIGINS:
-            return ["*"]
-        return [origin.strip() for origin in self.ALLOWED_ORIGINS.split(",") if origin.strip()]
+        import os
+
+        defaults = [
+            "https://gujjar-petrolium.vercel.app",
+            "https://gujjar-petrolium-git-main-kgcd.vercel.app",
+            "http://localhost:3000",
+            "http://127.0.0.1:3000",
+        ]
+        raw_sources = [
+            self.ALLOWED_ORIGINS,
+            self.CORS_ORIGINS,
+            self.FRONTEND_URL,
+            os.getenv("ALLOWED_ORIGINS", ""),
+            os.getenv("CORS_ORIGINS", ""),
+            os.getenv("FRONTEND_URL", ""),
+        ]
+
+        origins: List[str] = list(defaults)
+        for raw in raw_sources:
+            if not raw:
+                continue
+            for item in str(raw).split(","):
+                cleaned = item.strip().rstrip("/")
+                if cleaned and cleaned != "*" and cleaned not in origins:
+                    origins.append(cleaned)
+        return origins
 
 
 settings = Settings()
